@@ -44,17 +44,24 @@
   }
 
   // 挂载宿主：<div data-ascii-piece="name" data-ascii-options='{json}'> → 内部建 canvas
+  // 文本 piece → <pre>（跟随宿主 CSS 字号/颜色）；彩色 piece（有 palette）→ canvas
+  function makeRenderEl(piece) {
+    return piece.meta && piece.meta.palette ? document.createElement("canvas") : document.createElement("pre");
+  }
+  function mountIntoEl(el, piece, opts) {
+    var renderEl = makeRenderEl(piece);
+    el.replaceChildren(renderEl);
+    mount(renderEl, piece, opts || {});
+    el.classList.add("ascii-mounted");
+  }
   function mountHost(el) {
     if (el.dataset.asciiMounted) return;
     el.dataset.asciiMounted = "1";
     var name = el.dataset.asciiPiece;
     var opts = {};
     try { opts = JSON.parse(el.dataset.asciiOptions || "{}"); } catch (e) {}
-    var canvas = document.createElement("canvas");
-    el.replaceChildren(canvas);
     getPiece(name).then(function(p) {
-      mount(canvas, p, opts);
-      el.classList.add("ascii-mounted");
+      mountIntoEl(el, p, opts);
     }).catch(function(err) {
       console.warn("ascii piece failed:", name, err && err.message);
     });
@@ -70,14 +77,10 @@
     kit: function() { return import("ascii.rest/kit"); },
     getPiece: getPiece,
     mountInto: function(el, name, opts) {
-      var canvas = document.createElement("canvas");
-      el.replaceChildren(canvas);
-      getPiece(name).then(function(p) { mount(canvas, p, opts || {}); });
+      getPiece(name).then(function(p) { mountIntoEl(el, p, opts || {}); });
     },
     mountKitPiece: function(el, piece) {
-      var canvas = document.createElement("canvas");
-      el.replaceChildren(canvas);
-      mount(canvas, piece);
+      mountIntoEl(el, piece, {});
     },
     mountAll: mountAll,
   };
