@@ -20,35 +20,42 @@ const sortedYears = [...grouped.keys()].sort((a, b) => b - a);
 
 <Layout title="archive">
   <div style="margin-bottom: 0.5rem;">
-    <span style="color: var(--green);">[guest@brownlu-blog]</span>
+    <span style="color: var(--green);">[</span><span class="prompt-user-display" style="color: var(--yellow);">guest</span><span style="color: var(--dim);">@brownlu-blog]</span>
     <span style="color: var(--dim);"> ~ $ </span>
     <span>ls -la /archive</span>
   </div>
 
   <p style="margin-bottom: 1rem; color: var(--dim);">total {posts.length} posts</p>
 
+  <div style="margin-bottom:1.5rem;">
+    <h2 class="divider-title" style="margin-top:0;">$ cal --this-month</h2>
+    <div style="color:var(--dim);font-size:0.8125rem;line-height:1.8;margin-bottom:1rem;">
+      archive 按年 → 月 → 日期组织，<br/>锚点链接可直接跳转年份。
+    </div>
+    <div style="display:flex;justify-content:center;">
+      <div class="ascii-piece" style="font-size:0.85rem;" aria-hidden="true">
+        <ascii-art piece="calendar" options={'{"monday":true,"time":true}'}></ascii-art>
+      </div>
+    </div>
+  </div>
+
   {sortedYears.map((year) => {
     const months = grouped.get(year);
     const sortedMonths = [...months.keys()].sort((a, b) => b - a);
+    const yearPosts = sortedMonths.flatMap(m => months.get(m));
     return (
-      <div style="margin-bottom: 1.5rem;">
-        <div id={"year-" + year} style="color: var(--yellow); font-size: 1rem; margin-bottom: 0.5rem;">{year}</div>
-        {sortedMonths.map((month) => {
-          const mposts = months.get(month);
-          return (
-            <div style="margin-bottom: 0.5rem; padding-left: 1rem;">
-              <div style="color: var(--dim); font-size: 0.8125rem; margin-bottom: 0.25rem;">
-                <span style="color: var(--green);">├─</span> {String(month).padStart(2, "0")} ({mposts.length})
-              </div>
-              {mposts.map((p) => (
-                <div style="padding-left: 1.5rem; font-size: 0.8125rem; line-height: 1.8;">
-                  <span style="color: var(--dim);">{String(month).padStart(2, "0")}-{String(p.data.date.getDate()).padStart(2, "0")}</span>
-                  <a href={"/blog/" + p.slug} style="color: var(--fg); text-decoration: none; margin-left: 0.5rem;">{p.data.title}</a>
-                </div>
-              ))}
+      <div style="margin-bottom: 2rem;">
+        <h2 class="divider-title" id={"year-" + year}>{year} <span style="color:var(--dim);font-size:0.75rem;">({yearPosts.length})</span></h2>
+        <div style="margin-left:0.25rem;border-left:1px dashed var(--border);padding-left:1rem;">
+          {yearPosts.map((p) => (
+            <div style="display:flex;align-items:baseline;gap:0.5rem;font-size:0.8125rem;line-height:2;">
+              <span aria-hidden="true" style="color:var(--green);flex-shrink:0;margin-left:-1.35rem;text-shadow:0 0 6px rgba(51,255,51,0.4);">●</span>
+              <span style="color:var(--dim);white-space:nowrap;">{String(p.data.date.getMonth() + 1).padStart(2, "0")}-{String(p.data.date.getDate()).padStart(2, "0")}</span>
+              <a href={"/blog/" + p.slug} style="color: var(--fg); text-decoration: none;">{p.data.title}</a>
             </div>
-          );
-        })}
+          ))}
+          <div style="line-height:2;"><span aria-hidden="true" style="color:var(--border);margin-left:-1.35rem;">◇</span></div>
+        </div>
       </div>
     );
   })}

@@ -30,7 +30,7 @@ const posts = sorted.slice((pageNum - 1) * PAGE_SIZE, pageNum * PAGE_SIZE);
 
 <Layout title={`blog — page ${pageNum}`}>
   <div style="margin-bottom: 0.5rem;">
-    <span style="color: var(--green);">[guest@brownlu-blog]</span>
+    <span style="color: var(--green);">[</span><span class="prompt-user-display" style="color: var(--yellow);">guest</span><span style="color: var(--dim);">@brownlu-blog]</span>
     <span style="color: var(--dim);"> ~ $ </span>
     <span>ls -la /blog (page {pageNum}/{totalPages})</span>
   </div>

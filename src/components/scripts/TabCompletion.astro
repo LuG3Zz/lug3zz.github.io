@@ -1,12 +1,22 @@
 <script is:inline>
   var grepResults = document.getElementById("grep-results");
-  var searchIndex = JSON.parse(document.getElementById("search-index").textContent);
+  // Search index lives at /search-index.json (fetched lazily) — keeps it out
+  // of every page's HTML and away from password-protected content.
+  var searchIndex = null;
+  function ensureSearchIndex(cb) {
+    if (searchIndex) { cb(searchIndex); return; }
+    fetch("/search-index.json").then(function(r) { return r.json(); }).then(function(idx) {
+      searchIndex = idx;
+      cb(idx);
+    });
+  }
 
   function escHtml(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
   function showGrepResults(query) {
+    ensureSearchIndex(function(searchIndex) {
     var q = query.toLowerCase();
     var scored = searchIndex.map(function(p) {
       var title = p.title.toLowerCase();
@@ -42,6 +52,7 @@
     }
     grepResults.innerHTML = html;
     grepResults.classList.add("show");
+    });
   }
 
   document.addEventListener("keydown", function(e) {

@@ -1,28 +1,10 @@
 ---
-import { readFileSync } from "fs";
-import { join } from "path";
-import { getCollection } from "astro:content";
 import Layout from "../layouts/Layout.astro";
-
-const posts = (await getCollection("blog")).filter(p => !p.data.draft);
-const index = posts.map((p) => {
-  const filePath = join(process.cwd(), "src/content/blog", p.id);
-  let content = "";
-  try { content = readFileSync(filePath, "utf-8"); } catch (_) {}
-  return {
-    slug: p.slug,
-    title: p.data.title,
-    description: p.data.description ?? "",
-    tags: p.data.tags ?? [],
-    date: p.data.date.toISOString().slice(0, 10),
-    content: content.replace(/---[\s\S]*?---/, "").trim(),
-  };
-});
 ---
 
 <Layout title="search">
   <div style="margin-bottom: 0.5rem;">
-    <span style="color: var(--green);">[guest@brownlu-blog]</span>
+    <span style="color: var(--green);">[</span><span class="prompt-user-display" style="color: var(--yellow);">guest</span><span style="color: var(--dim);">@brownlu-blog]</span>
     <span style="color: var(--dim);"> ~ $ </span>
     <span>grep --search</span>
   </div>
@@ -41,14 +23,15 @@ const index = posts.map((p) => {
   </div>
 </Layout>
 
-<script is:inline id="search-index-data" type="application/json">{JSON.stringify(index)}</script>
-
 <script>
 (function() {
-  const index = JSON.parse(document.getElementById("search-index-data").textContent);
   const input = document.getElementById("search-input");
   const results = document.getElementById("search-results");
   const stats = document.getElementById("search-stats");
+  let index = [];
+  let loaded = fetch("/search-index.json").then(function(r) { return r.json(); }).then(function(data) {
+    index = data;
+  });
 
   function score(post, query) {
     const q = query.toLowerCase();
@@ -66,6 +49,10 @@ const index = posts.map((p) => {
   }
 
   function search(query) {
+    loaded.then(function() { doSearch(query); });
+  }
+
+  function doSearch(query) {
     const q = query.trim();
     if (!q) {
       results.innerHTML = "";
@@ -89,7 +76,7 @@ const index = posts.map((p) => {
       var p = scored[i].post;
       html += '<li class="post-item">' +
         '<a class="post-title" href="/blog/' + p.slug + '" style="font-size:0.875rem;">' +
-          escHtml(p.title) +
+          escHtml(p.title) + (p.locked ? " 🔒" : "") +
         '</a>' +
         '<span class="post-date">' + p.date + '</span>' +
         (p.description ? '<div style="color:var(--dim);font-size:0.75rem;width:100%;margin-top:0.15rem;">' + escHtml(p.description) + '</div>' : '') +

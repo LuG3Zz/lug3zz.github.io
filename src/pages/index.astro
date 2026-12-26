@@ -1,5 +1,7 @@
 ---
 import { getCollection } from "astro:content";
+import { readFileSync } from "fs";
+import { join } from "path";
 import Layout from "../layouts/Layout.astro";
 import BlogPostItem from "../components/BlogPostItem.astro";
 import { quotes } from "../data/quotes";
@@ -13,6 +15,14 @@ const sorted = visible
 const siteName = "brownlu-blog";
 const tagline = "a terminal-themed blog";
 const fortune = quotes[Math.floor(Math.random() * quotes.length)];
+const totalWords = visible.reduce((sum, p) => {
+  try {
+    const body = readFileSync(join(process.cwd(), "src/content/blog", p.id), "utf-8").replace(/---[\s\S]*?---/, "");
+    return sum + (body.match(/[a-zA-Z]+/g) || []).length + (body.match(/[\u4e00-\u9fff]/g) || []).length;
+  } catch (_) { return sum; }
+}, 0);
+const tagCount = new Set(visible.flatMap(p => p.data.tags ?? [])).size;
+const seriesCount = new Set(visible.map(p => p.data.series).filter(Boolean)).size;
 
 const cmdStyle = "color:var(--fg-bright);";
 const dimStyle = "color:var(--dim);";
@@ -25,18 +35,18 @@ const promptUser = "guest";
 
 <Layout title={siteName}>
   <div style="margin-bottom:0.5rem;">
-    <span style="color:var(--green);">┌──(</span><span class="prompt-user-display" style="color:var(--yellow);">guest</span><span style="color:var(--dim);">@</span><span style="color:var(--blue);">brownlu-blog</span><span style="color:var(--green);">)</span><span style="color:var(--dim);"> ~$ </span>
+    <span style="color:var(--green);">┌──(</span><span class="prompt-user-display" style="color:var(--yellow);">guest</span><span style="color:var(--dim);padding:0 0.4em;">@</span><span style="color:var(--blue);padding-right:0.4em;">brownlu-blog</span><span style="color:var(--green);padding-right:0.4em;">)</span><span style="color:var(--dim);padding-right:0.4em;">~$</span>
     <span style={cmdStyle}>./welcome.sh --greet</span>
   </div>
-  <pre id="welcome-output" style="color:var(--yellow);margin:0 0 1.5rem 0;line-height:1.4;white-space:pre;overflow-x:auto;background:none;border:none;padding:0;font-family:inherit;"></pre>
+  <pre id="welcome-output" style="color:var(--yellow);margin:0 0 1rem 0;line-height:1.4;white-space:pre;overflow-x:auto;background:none;border:none;padding:0;font-family:inherit;"></pre>
 
   <details class="help-section" id="help-section">
-    <summary style="margin-bottom:0.5rem;cursor:pointer;list-style:none;display:flex;align-items:center;gap:0.5rem;">
-      <span style="color:var(--green);">┌──(</span><span class="prompt-user-display" style="color:var(--yellow);">guest</span><span style="color:var(--dim);">@</span><span style="color:var(--blue);">brownlu-blog</span><span style="color:var(--green);">)</span><span style="color:var(--dim);"> ~$ </span>
-      <span style={cmdStyle}>help --show-commands</span>
+    <summary style="margin-bottom:0.5rem;cursor:pointer;list-style:none;display:flex;align-items:center;gap:0;">
+      <span style="color:var(--green);">┌──(</span><span class="prompt-user-display" style="color:var(--yellow);">guest</span><span style="color:var(--dim);padding:0 0.4em;">@</span><span style="color:var(--blue);padding-right:0.4em;">brownlu-blog</span><span style="color:var(--green);padding-right:0.4em;">)</span><span style="color:var(--dim);padding-right:0.4em;">~$</span>
+      <span style={cmdStyle}>&nbsp;help --show-commands</span>
       <span id="help-toggle" style="color:var(--dim);font-size:0.75rem;margin-left:auto;">[+]</span>
     </summary>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.25rem 1rem;font-size:0.8125rem;margin-bottom:1.5rem;line-height:1.9;padding:0.25rem 0 0.25rem 0.5rem;border-left:2px solid var(--border);">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.25rem 1rem;font-size:0.8125rem;margin-bottom:1rem;line-height:1.9;padding:0.25rem 0 0.25rem 0.5rem;border-left:2px solid var(--border);">
       <div><span style="color:var(--yellow);min-width:10rem;display:inline-block;">  help</span><span style="color:var(--dim);">— show commands</span></div>
       <div><span style="color:var(--yellow);min-width:10rem;display:inline-block;">  cat &lt;slug&gt;</span><span style="color:var(--dim);">— read a post</span></div>
       <div><span style="color:var(--yellow);min-width:10rem;display:inline-block;">  ls</span><span style="color:var(--dim);">— list posts</span></div>
@@ -62,25 +72,28 @@ const promptUser = "guest";
     </div>
   </details>
 
-  <div style={sepStyle}></div>
-
-  <div style="margin-bottom:1rem;">
-    <span style="color:var(--green);">┌──(</span><span class="prompt-user-display" style="color:var(--yellow);">guest</span><span style="color:var(--dim);">@</span><span style="color:var(--blue);">brownlu-blog</span><span style="color:var(--green);">)</span><span style="color:var(--dim);"> ~$ </span>
-    <span style={cmdStyle}>ls --latest --posts 5</span>
-  </div>
-
-  <h2 style="font-size:0.9rem;margin:0 0 0.75rem 0.5rem;color:var(--fg-bright);display:flex;align-items:center;gap:0.4rem;">
-    <span style="color:var(--green);">◆</span> Latest Posts
-  </h2>
+  <h2 class="divider-title">ls --latest --posts 5</h2>
 
   <ul class="post-list">
-    {sorted.slice(0, 5).map((post) => <BlogPostItem {post} showMeta={false} />)}
+    {sorted.slice(0, 5).map((post, i, arr) => (
+      <BlogPostItem {post} showMeta={false} connector={(i === arr.length - 1 ? "└─" : "├─") + " "} />
+    ))}
   </ul>
 
   <div style="margin-top:1rem;display:flex;gap:0.75rem;flex-wrap:wrap;padding-left:0.5rem;">
     <a href="/blog" class="tag" style="font-size:0.8125rem;">→ view all (ls -la /blog)</a>
     <span style="color:var(--dim);">|</span>
     <a href="/tags" class="tag" style="font-size:0.8125rem;">→ browse by tags (/tags)</a>
+  </div>
+
+  <h2 class="divider-title">neofetch --short</h2>
+  <div style="display:flex;gap:2.5rem;flex-wrap:wrap;align-items:center;font-size:0.8125rem;padding:0 0.5rem;line-height:1.8;">
+    <ascii-art class="ascii-distro" piece="cachyos" style="width:96px;" aria-hidden="true"></ascii-art>
+    <div><span style="color:var(--dim);">posts</span> <span style="color:var(--fg-bright);">{sorted.length}</span></div>
+    <div><span style="color:var(--dim);">tags</span> <span style="color:var(--fg-bright);">{tagCount}</span></div>
+    <div><span style="color:var(--dim);">series</span> <span style="color:var(--fg-bright);">{seriesCount}</span></div>
+    <div><span style="color:var(--dim);">words</span> <span style="color:var(--fg-bright);">{(totalWords / 1000).toFixed(1)}k</span></div>
+    <div><span style="color:var(--dim);">engine</span> <span style="color:var(--green);">astro 5</span></div>
   </div>
 
   <div style={sepStyle}></div>
@@ -90,34 +103,54 @@ const promptUser = "guest";
       <span style="color:var(--green);font-size:0.6rem;">◆</span> $ fortune
     </div>
     <div style="padding-left:0.3rem;">
-      <span style="color:var(--fg);font-size:0.875rem;font-style:italic;">"{fortune.text}"</span>
-      {fortune.author && <span style="color:var(--dim);font-size:0.8125rem;"> — <span style="color:var(--cyan);">{fortune.author}</span></span>}
+      <span id="fortune-text" style="color:var(--fg);font-size:0.875rem;font-style:italic;">"{fortune.text}"</span>
+      <span id="fortune-author" style="color:var(--dim);font-size:0.8125rem;">{fortune.author && <span> — <span style="color:var(--cyan);">{fortune.author}</span></span>}</span>
     </div>
   </div>
 </Layout>
-</Layout>
 
-<script define:vars={{ siteName, tagline }}>
+<script define:vars={{ siteName, tagline, postsCount: sorted.length, firstCommit: "2026-04-28T22:28:26+08:00" }}>
 var user = localStorage.getItem("logged-in") === "true" ? "root" : "guest";
 document.querySelectorAll(".prompt-user-display").forEach(function(el) { el.textContent = user; });
 var el = document.getElementById("welcome-output");
 var cursor = '<span class="cursor-block" style="display:inline-block;"></span>';
 
-var cow = "  \\   ^__^\n" +
-  "   \\  (oo)\\_______\n" +
-  "      (__)\\       )\\/\\\n" +
-  "          ||----w |\n" +
-  "          ||     ||";
+var cow = [
+  "  \\   ^__^",
+  "   \\  (oo)\\_______",
+  "      (__)\\       )\\/\\",
+  "          ||----w |",
+  "          ||     ||"
+];
 
+function cw(s) {
+  var w = 0;
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    w += (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3000 && c <= 0x303f) || (c >= 0xff00 && c <= 0xffef) ? 2 : 1;
+  }
+  return w;
+}
+function padW(s, n) { return s + " ".repeat(Math.max(0, n - cw(s))); }
+
+var upDays = Math.floor((Date.now() - new Date(firstCommit).getTime()) / 86400000);
 var hr = new Date().getHours();
 var greet = hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening";
-var user = localStorage.getItem("logged-in") === "true" ? "root" : "guest";
-var today = new Date().toLocaleDateString("zh-CN", { month: "numeric", day: "numeric", weekday: "short" });
-var msg = greet + ", " + user + "! Today is " + today + ".";
-var border = "+" + "-".repeat(msg.length + 2) + "+";
-var bubble = border + "\n| " + msg + " |\n" + border;
-
-var fullText = "Welcome to " + siteName + " — " + tagline + ".\n\n" + bubble + "\n" + cow;
+var dateStr = new Date().toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "short" });
+var box = [
+  "┌─ welcome ─────────────",
+  "│ " + siteName + " — " + tagline,
+  "│ " + greet + ", " + user + "!",
+  "│ " + dateStr + " · uptime " + upDays + "d · posts " + postsCount,
+  "└───────────────────────"
+];
+var maxW = 0;
+box.forEach(function(s) { maxW = Math.max(maxW, cw(s)); });
+var rows = [];
+for (var i = 0; i < Math.max(box.length, cow.length); i++) {
+  rows.push(padW(box[i] || "", maxW) + (cow[i] || ""));
+}
+var fullText = rows.join("\n");
 var i = 0;
 function type() {
   if (i < fullText.length) {
@@ -125,7 +158,7 @@ function type() {
     var escaped = ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch === "&" ? "&amp;" : ch;
     el.innerHTML = el.innerHTML.slice(0, -cursor.length) + escaped + cursor;
     i++;
-    setTimeout(type, 20 + Math.random() * 20);
+    setTimeout(type, 18 + Math.random() * 18);
   } else {
     el.innerHTML = el.innerHTML.slice(0, -cursor.length);
   }
@@ -139,4 +172,18 @@ if (helpSection) {
     helpToggle.textContent = helpSection.open ? "[-]" : "[+]";
   });
 }
+
+// Fortune — live from 一言 API (local quote stays as fallback)
+fetch("https://v1.hitokoto.cn/?c=i&c=k&c=d")
+  .then(function(r) { return r.json(); })
+  .then(function(j) {
+    if (!j.hitokoto) return;
+    var t = document.getElementById("fortune-text");
+    var a = document.getElementById("fortune-author");
+    if (!t) return;
+    t.textContent = "\u201c" + j.hitokoto + "\u201d";
+    var src = [j.from_who, j.from].filter(Boolean).join(" · ");
+    if (a) { a.textContent = src ? " — " + src : ""; a.style.display = src ? "inline" : "none"; }
+  })
+  .catch(function() { /* keep the local quote */ });
 </script>

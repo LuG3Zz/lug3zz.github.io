@@ -17,59 +17,91 @@
     if (e.key === "Escape") hideToast();
   });
 
-  // Weather
-  function windArrow(dir) {
-    const m = { N:"↓", NNE:"↙", NE:"↙", ENE:"←", E:"←", ESE:"↖", SE:"↖", SSE:"↑", S:"↑", SSW:"↗", SW:"↗", WSW:"→", W:"→", WNW:"↘", NW:"↘", NNW:"↓" };
-    return m[dir] || "―";
+  // Weather — Open-Meteo (no key, CORS-friendly; wttr.in is unreachable in CN)
+  var WMO_MAP = {
+    0: ["晴", "\u2600\ufe0f"], 1: ["基本晴", "\ud83c\udf24"], 2: ["局部多云", "\u26c5"], 3: ["阴", "\u2601"],
+    45: ["雾", "\ud83c\udf2b"], 48: ["冻雾", "\ud83c\udf2b"],
+    51: ["毛毛雨", "\ud83c\udf26"], 53: ["毛毛雨", "\ud83c\udf26"], 55: ["毛毛雨", "\ud83c\udf28"],
+    61: ["小雨", "\ud83c\udf27"], 63: ["中雨", "\ud83c\udf27"], 65: ["大雨", "\ud83c\udf27"],
+    66: ["冻雨", "\ud83c\udf27"], 67: ["冻雨", "\ud83c\udf27"],
+    71: ["小雪", "\ud83c\udf28"], 73: ["中雪", "\ud83c\udf28"], 75: ["大雪", "\u2744"], 77: ["雪粒", "\ud83c\udf28"],
+    80: ["阵雨", "\ud83c\udf26"], 81: ["阵雨", "\ud83c\udf27"], 82: ["暴雨", "\u26c8"],
+    85: ["阵雪", "\ud83c\udf28"], 86: ["阵雪", "\ud83c\udf28"],
+    95: ["雷暴", "\u26c8"], 96: ["雷暴冰雹", "\u26c8"], 99: ["雷暴冰雹", "\u26c8"]
+  };
+  var WIND_DIRS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "WNW", "NW", "NNW", "N"];
+  var WIND_ARROWS = ["\u2193", "\u2199", "\u2199", "\u2190", "\u2190", "\u2196", "\u2196", "\u2191", "\u2191", "\u2197", "\u2197", "\u2192", "\u2192", "\u2198", "\u2198", "\u2193"];
+
+  function weatherSpinner(el) {
+    var frames = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f";
+    var idx = 0;
+    var t = setInterval(function() { idx = (idx + 1) % frames.length; el.textContent = frames[idx] + " loading..."; }, 80);
+    return function() { clearInterval(t); };
   }
-  function weatherEmoji(desc) {
-    const d = desc.toLowerCase();
-    if (d.includes("sunny") || d.includes("clear") || d.includes("晴")) return "☀️";
-    if (d.includes("rain") || d.includes("drizzle") || d.includes("shower") || d.includes("雨") || d.includes("阵雨")) return "🌧️";
-    if (d.includes("snow") || d.includes("sleet") || d.includes("ice") || d.includes("雪") || d.includes("冰")) return "❄️";
-    if (d.includes("thunder") || d.includes("storm") || d.includes("雷") || d.includes("暴")) return "⛈️";
-    if (d.includes("fog") || d.includes("mist") || d.includes("haze") || d.includes("雾") || d.includes("霾")) return "🌫️";
-    if (d.includes("cloud") || d.includes("overcast") || d.includes("云") || d.includes("阴")) return "☁️";
-    return "🌤️";
+
+  function weatherHtml(city, code, tempC, humidity, windDir, windKmh) {
+    var w = WMO_MAP[code] || WMO_MAP[3];
+    var arrow = WIND_ARROWS[Math.round(windDir / 22.5) % 16];
+    return '<div style="font-size:0.8125rem;">' + w[1] + " " + (city ? "<b>" + city + "</b> · " : "") + w[0] + "</div>" +
+      '<div style="color:var(--dim);font-size:0.75rem;margin-top:2px;">\ud83c\udf21 ' + tempC + "\u00b0C \u00b7 \ud83d\udca7" + humidity + "% \u00b7 " + arrow + " " + Math.round(windKmh) + "km/h</div>";
   }
+
+  function fetchWeatherAt(lat, lng, city) {
+    var el = document.getElementById("weather-body");
+    if (!el) return;
+    var stopSpin = weatherSpinner(el);
+    fetch("https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lng +
+        "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m&timezone=auto")
+      .then(function(r) { return r.json(); })
+      .then(function(j) {
+        stopSpin();
+        var c = j.current || {};
+        el.innerHTML = weatherHtml(city, c.weather_code, Math.round(c.temperature_2m), c.relative_humidity_2m, c.wind_direction_10m, c.wind_speed_10m);
+      })
+      .catch(function() { stopSpin(); el.textContent = "\u2601 --.-\u00b0C"; });
+  }
+
+  function geocodeCity(name, cb) {
+    fetch("https://geocoding-api.open-meteo.com/v1/search?name=" + encodeURIComponent(name) + "&count=1&language=zh&format=json")
+      .then(function(r) { return r.json(); })
+      .then(function(j) {
+        var hit = j.results && j.results[0];
+        cb(hit ? { name: hit.name + (hit.admin1 && hit.admin1 !== hit.name ? "·" + hit.admin1 : ""), lat: hit.latitude, lng: hit.longitude } : null);
+      }).catch(function() { cb(null); });
+  }
+
   const weatherEl = document.getElementById("weather-body");
   if (weatherEl) {
-    function fetchWeather(url) {
-      var ac = new AbortController();
-      setTimeout(function() { ac.abort(); }, 8000);
-      fetch(url, { signal: ac.signal })
+    var weatherDead = function() { weatherEl.textContent = "\u2601 --.-\u00b0C"; };
+    // 二级兜底：定位被拒/失败时用 IP 粗定位（geojs，无 key）
+    function ipWeatherFallback() {
+      fetch("https://get.geojs.io/v1/ip/geo.json")
         .then(function(r) { return r.json(); })
-        .then(function(j) {
-          var cc = j.current_condition[0];
-          var city = j.nearest_area?.[0]?.areaName?.[0]?.value || "";
-          var region = j.nearest_area?.[0]?.region?.[0]?.value || "";
-          var loc = city + (city && region && region !== city ? ", " + region : region ? ", " + region : "");
-          var desc = (cc.lang_zh?.[0]?.value) || cc.weatherDesc[0].value;
-          var emoji = weatherEmoji(desc);
-          var wind = windArrow(cc.winddir16Point) + " " + cc.windspeedKmph + " km/h";
-          weatherEl.innerHTML = '<div>' + (loc ? loc + "  " : "") + emoji + " " + desc + '</div>' +
-            '<div>🌡️ ' + cc.temp_C + '°C</div>' +
-            '<div>💧 ' + cc.humidity + '%  ·  🌀 ' + wind + '</div>';
+        .then(function(g) {
+          if (!g || !g.latitude) { weatherDead(); return; }
+          var lat = Math.round(parseFloat(g.latitude) * 10) / 10;
+          var lng = Math.round(parseFloat(g.longitude) * 10) / 10;
+          fetchWeatherAt(lat, lng, g.city || "");
         })
-        .catch(function() { weatherEl.textContent = "☁️ --.-°C"; });
+        .catch(weatherDead);
     }
-    var savedCity = localStorage.getItem("weather-city");
-    if (savedCity) {
-      fetchWeather("https://wttr.in/" + encodeURIComponent(savedCity) + "?format=j1&lang=zh");
+    var savedCity = null;
+    try { savedCity = JSON.parse(localStorage.getItem("weather-city")); } catch (e) {}
+    if (savedCity && savedCity.lat) {
+      fetchWeatherAt(savedCity.lat, savedCity.lng, savedCity.name);
     } else if (navigator.geolocation) {
       navigator.geolocation.getCurrentPosition(
         function(pos) {
-          // Round to 1 decimal (~11km resolution) for city-level only
+          // Round to ~11km resolution
           var lat = Math.round(pos.coords.latitude * 10) / 10;
           var lng = Math.round(pos.coords.longitude * 10) / 10;
-          fetchWeather("https://wttr.in/" + lat + "," + lng + "?format=j1&lang=zh");
-          localStorage.setItem("weather-city", lat + "," + lng);
+          fetchWeatherAt(lat, lng, "");
         },
-        function() { fetchWeather("https://wttr.in/?format=j1&lang=zh"); },
+        ipWeatherFallback,
         { timeout: 8000, enableHighAccuracy: true }
       );
     } else {
-      fetchWeather("https://wttr.in/?format=j1&lang=zh");
+      ipWeatherFallback();
     }
   }
 
@@ -114,95 +146,41 @@
 
   function updatePrompt() {
     var el = document.getElementById("prompt-user");
-    if (el) el.textContent = localStorage.getItem("logged-in") === "true" ? (localStorage.getItem("gist-user") || "root") : "guest";
+    if (el) el.textContent = isAuthed() ? (authUser() || "root") : "guest";
   }
 
-  // ─── Crypto ────────────────────────────────
-  function sha256(str) {
-    return crypto.subtle.digest("SHA-256", new TextEncoder().encode(str)).then(function(buf) {
-      return Array.from(new Uint8Array(buf)).map(function(b) { return b.toString(16).padStart(2, "0"); }).join("");
-    });
+  // Refresh in-page prompt labels (.prompt-user-display) on index-like pages —
+  // SPA navigation replaces <main> without re-running page scripts.
+  function refreshPageUserLabels() {
+    var user = isAuthed() ? (authUser() || "root") : "guest";
+    document.querySelectorAll(".prompt-user-display").forEach(function(el) { el.textContent = user; });
   }
 
-  function xorEncrypt(text, keyHex) {
-    var key = [];
-    for (var i = 0; i < keyHex.length; i += 2) key.push(parseInt(keyHex.substring(i, i + 2), 16));
-    var bytes = new TextEncoder().encode(text);
-    var r = "";
-    for (var i = 0; i < bytes.length; i++) r += String.fromCharCode(bytes[i] ^ key[i % key.length]);
-    return btoa(r);
-  }
-
-  function xorDecrypt(cipher, keyHex) {
-    var key = [];
-    for (var i = 0; i < keyHex.length; i += 2) key.push(parseInt(keyHex.substring(i, i + 2), 16));
-    var raw = atob(cipher);
-    var bytes = new Uint8Array(raw.length);
-    for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i) ^ key[i % key.length];
-    return new TextDecoder().decode(bytes);
-  }
-
-  // ─── Gist sync ─────────────────────────────
-  function fetchGistJson(gid) {
-    return fetch("https://api.github.com/gists/" + gid).then(function(res) {
-      if (res.status === 401) return null;
-      return res.json();
-    }).then(function(json) {
-      if (!json || !json.files || !json.files["data.json"]) return null;
-      try { return JSON.parse(json.files["data.json"].content); } catch(e) { return null; }
-    });
-  }
-
-  function loadGist(gid) {
-    if (!gid) gid = localStorage.getItem("gist-id");
-    if (!gid) { gistData = loadLocal() || defaultGistData(); return Promise.resolve(gistData); }
-    return fetchGistJson(gid).then(function(payload) {
-      if (!payload) { gistData = loadLocal() || defaultGistData(); return gistData; }
-      var key = localStorage.getItem("gist-key");
-      if (payload.v === 1 && payload.h) {
-        if (!key) { gistData = loadLocal() || defaultGistData(); return gistData; }
-        if (key !== payload.h) { gistData = loadLocal() || defaultGistData(); return gistData; }
-        gistData = payload.d ? JSON.parse(xorDecrypt(payload.d, key)) : defaultGistData();
-      } else {
-        if (key && payload.passwordHash && key !== payload.passwordHash) { gistData = loadLocal() || defaultGistData(); return gistData; }
-        gistData = payload;
+  // ─── Scramble-decode animation for section titles ──────────
+  function scrambleText(el) {
+    var original = el.getAttribute("data-scramble") || el.textContent;
+    el.setAttribute("data-scramble", original);
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { el.textContent = original; return; }
+    var pool = "!<>-_\\/[]{}=+*^?#";
+    var frame = 0, total = 20;
+    var timer = setInterval(function() {
+      frame++;
+      var reveal = Math.floor(original.length * frame / total);
+      var out = "";
+      for (var i = 0; i < original.length; i++) {
+        out += i < reveal || original[i] === " " || original[i] === "\n" ? original[i] : pool[Math.floor(Math.random() * pool.length)];
       }
-      saveLocal(gistData);
-      return gistData;
-    });
+      el.textContent = out;
+      if (frame >= total) { clearInterval(timer); el.textContent = original; }
+    }, 28);
+  }
+  function scrambleTitles() {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    document.querySelectorAll(".divider-title, .sec-head, .ascii-art, .article-title").forEach(scrambleText);
   }
 
-  function findGistByUser(username) {
-    var url = "https://api.github.com/users/" + encodeURIComponent(username) + "/gists?per_page=30";
-    return fetch(url).then(function(r) { return r.json(); }).then(function(gists) {
-      if (!Array.isArray(gists)) return null;
-      for (var i = 0; i < gists.length; i++) {
-        if (gists[i].files["data.json"]) return gists[i];
-      }
-      return null;
-    });
-  }
-
-  function saveGist(data) {
-    var gid = localStorage.getItem("gist-id");
-    var pat = localStorage.getItem("gist-pat");
-    if (!gid || !pat) { saveLocal(data); return Promise.resolve(true); }
-    var key = localStorage.getItem("gist-key");
-    var payload;
-    if (key) {
-      payload = { v: 1, h: key, d: xorEncrypt(JSON.stringify(data), key) };
-    } else {
-      payload = data;
-    }
-    var body = JSON.stringify({ files: { "data.json": { content: JSON.stringify(payload) } } });
-    return fetch("https://api.github.com/gists/" + gid, {
-      method: "PATCH", headers: { "Authorization": "token " + pat, "Content-Type": "application/json" }, body: body
-    }).then(function(r) { var ok = r.status === 200; if (ok) saveLocal(data); return ok; });
-  }
-
-  function hasGist() {
-    return localStorage.getItem("gist-pat") && localStorage.getItem("gist-id");
-  }
+  // ─── Data persistence ─────────────────────────────────────
+  // Note: crypto + gist/bin I/O + auth actions live in Auth.astro.
 
   // ─── Display utilities ─────────────────────
   function strWidth(s) {
@@ -367,6 +345,27 @@
     panel.classList.toggle("visible");
     if (expand) expand.style.display = panel.classList.contains("visible") ? "none" : "block";
     if (panel.classList.contains("visible")) alignSidebars();
+  }
+
+  // ─── Login dialog entry points ────────────────────────────
+  var promptUser = document.getElementById("prompt-user");
+  if (promptUser) {
+    promptUser.style.cursor = "pointer";
+    promptUser.title = "click to login / logout";
+    promptUser.addEventListener("click", function() { openLoginDialog(); });
+  }
+
+  // Todo panel header collapse/expand (moved from inline onclick)
+  var todoHead = document.getElementById("todo-head");
+  if (todoHead) {
+    todoHead.addEventListener("click", function() {
+      var body = document.getElementById("todo-body");
+      if (!body) return;
+      body.style.display = body.style.display === "none" ? "block" : "none";
+      todoHead.textContent = (body.style.display === "none" ? "[+] " : "[-] ") + (todoHead.getAttribute("data-label") || "");
+      todoHead.parentElement.style.padding = body.style.display === "none" ? "0.3rem 0.75rem" : "0.5rem 0.75rem";
+      todoHead.style.marginBottom = body.style.display === "none" ? "0" : "0.25rem";
+    });
   }
 
   function expandPanel(side) {
@@ -563,7 +562,7 @@
   }
 
   function renderProfile() {
-    var loggedIn = localStorage.getItem("logged-in") === "true";
+    var loggedIn = isAuthed();
     var right = document.getElementById("info-right");
     if (!right) return;
     if (!loggedIn) { renderAuthorInfo(); right.style.display = "block"; }
@@ -587,7 +586,7 @@
   }
 
   function renderUserProfile() {
-    var username = localStorage.getItem("gist-user") || "user";
+    var username = authUser() || "user";
     var html = '<img src="/images/avatar.png" alt="avatar" style="max-width:100%;height:auto;border-radius:4px;border:1px solid var(--border);margin-bottom:0.5rem;filter:' + getThemeFilter() + ';" />';
     html += '<div style="border-top:1px dashed var(--border);margin:0.5rem 0;"></div>';
     html += '<div id="profile-bio" style="font-size:0.75rem;line-height:1.8;">';
@@ -633,6 +632,41 @@
         el.style.height = "calc(100vh - " + navBottom + "px)";
       }
     });
+  }
+
+  // ─── ascii.rest piece player modal ─────────
+  function openAsciiModal(name) {
+    var ov = document.getElementById("ascii-modal");
+    if (!ov) {
+      ov = document.createElement("div");
+      ov.id = "ascii-modal";
+      ov.className = "ascii-modal-overlay";
+      ov.innerHTML = '<div class="ascii-modal-box">' +
+        '<div class="ascii-modal-titlebar">' +
+        '<span class="win-dot win-dot-red"></span><span class="win-dot win-dot-yellow"></span><span class="win-dot win-dot-green"></span>' +
+        '<span class="win-title" id="ascii-modal-title"></span>' +
+        '<span id="ascii-modal-close" style="margin-left:auto;color:var(--dim);cursor:pointer;padding:0 0.5rem;" onmouseover="this.style.color=\'var(--red)\'" onmouseout="this.style.color=\'var(--dim)\'">\u2715</span>' +
+        '</div>' +
+        '<div id="ascii-modal-body" class="ascii-piece" style="padding:0.5rem 1rem 1rem;overflow:auto;max-height:70vh;"></div>' +
+        '</div>';
+      document.body.appendChild(ov);
+      ov.addEventListener("click", function(e) { if (e.target === ov) closeAsciiModal(); });
+      ov.querySelector("#ascii-modal-close").addEventListener("click", closeAsciiModal);
+      document.addEventListener("keydown", function(e) { if (e.key === "Escape") closeAsciiModal(); });
+    }
+    ov.querySelector("#ascii-modal-title").textContent = "ascii " + name + " --play";
+    var body = ov.querySelector("#ascii-modal-body");
+    body.replaceChildren();
+    var el = document.createElement("ascii-art");
+    el.setAttribute("piece", name);
+    el.style.width = "min(88vw, 620px)";
+    body.appendChild(el);
+    ov.classList.add("show");
+  }
+
+  function closeAsciiModal() {
+    var ov = document.getElementById("ascii-modal");
+    if (ov) ov.classList.remove("show");
   }
 
   // ─── Panel focus guard ────────────────────

@@ -1,0 +1,292 @@
+<script is:inline>
+  // ─── Auth module ────────────────────────────────────────────
+  // Single source of truth for login/auth + remote storage.
+  // Backend: GitHub Gist (primary, account already available) or Gitee
+  // 代码片段 (fallback). The gist is world-readable but only ever stores
+  // ciphertext (zero-trust); writes require a personal access token with
+  // the gists scope:
+  //   v2 payload: { v:2, salt, it, data:{iv,d}, rkey:{iv,d} }
+  //     - key derived from the password via PBKDF2-SHA256 (200k iterations)
+  //     - the GCM auth tag doubles as the password verifier
+  //     - `rkey` holds the write credential (Gitee token), encrypted
+  var AUTH_STORE_KEY = "brownlu-auth";
+  var AUTH_PBKDF2_ITER = 200000;
+  var GITHUB_API = "https://api.github.com/gists";
+  var GITEE_API = "https://gitee.com/api/v5/gists";
+  var DATA_FILE = "data.json";
+
+  // ─── Auth store (localStorage) ──────────────────────────────
+  function authReadStore() {
+    try { return JSON.parse(localStorage.getItem(AUTH_STORE_KEY)) || null; } catch (e) { return null; }
+  }
+  function authWriteStore(st) {
+    localStorage.setItem(AUTH_STORE_KEY, JSON.stringify(st));
+  }
+  function authClearStore() {
+    localStorage.removeItem(AUTH_STORE_KEY);
+  }
+
+  function authStore() {
+    var st = authReadStore();
+    if (st) return st;
+    // Clean up pre-refactor Gist keys (old data was discarded, not migrated)
+    var hadLegacy = localStorage.getItem("gist-id") || localStorage.getItem("gist-pat") || localStorage.getItem("gist-key");
+    ["gist-id", "gist-pat", "gist-key", "gist-user"].forEach(function(k) { localStorage.removeItem(k); });
+    if (hadLegacy) localStorage.removeItem("logged-in");
+    return { provider: "github", user: "", id: null, key: null };
+  }
+
+  function isAuthed() { return localStorage.getItem("logged-in") === "true"; }
+  function authUser() { return authStore().user || ""; }
+
+  // ─── Crypto helpers ─────────────────────────────────────────
+  function b64ToBytes(b64) {
+    var bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  function bytesToB64(bytes) {
+    var s = "";
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+  function randomB64(n) {
+    var b = new Uint8Array(n);
+    crypto.getRandomValues(b);
+    return bytesToB64(b);
+  }
+
+  function deriveKeyRaw(password, saltB64, iterations) {
+    return crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"])
+      .then(function(base) {
+        return crypto.subtle.deriveBits(
+          { name: "PBKDF2", salt: b64ToBytes(saltB64), iterations: iterations, hash: "SHA-256" }, base, 256);
+      });
+  }
+  function importAesKey(rawBytes) {
+    return crypto.subtle.importKey("raw", rawBytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  }
+  function aesEncrypt(aesKey, text) {
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, aesKey, new TextEncoder().encode(text)).then(function(ct) {
+      return { iv: bytesToB64(iv), d: bytesToB64(new Uint8Array(ct)) };
+    });
+  }
+  function aesDecrypt(aesKey, blob) {
+    if (!blob || !blob.iv || !blob.d) return Promise.reject(new Error("no blob"));
+    return crypto.subtle.decrypt({ name: "AES-GCM", iv: b64ToBytes(blob.iv) }, aesKey, b64ToBytes(blob.d)).then(function(pt) {
+      return new TextDecoder().decode(pt);
+    });
+  }
+
+  // ─── Remote payload encode/decode ───────────────────────────
+  // Decode a v2 payload into { data, rkey, keyRaw, salt, it } or null when
+  // authentication fails. `password` optional (startup restore uses the key
+  // material stored in the auth store instead).
+  function decodeRemotePayload(payload, password) {
+    if (!payload || payload.v !== 2 || !payload.salt || !payload.data) return Promise.resolve(null);
+    var rawPromise;
+    if (password) rawPromise = deriveKeyRaw(password, payload.salt, payload.it);
+    else {
+      var st = authStore();
+      rawPromise = st.keyB64 ? Promise.resolve(b64ToBytes(st.keyB64)) : null;
+    }
+    if (!rawPromise) return Promise.resolve(null);
+    return rawPromise.then(function(raw) {
+      return importAesKey(raw).then(function(aesKey) {
+        return aesDecrypt(aesKey, payload.data).then(function(json) {
+          var data = JSON.parse(json);
+          var rkeyPromise = payload.rkey
+            ? aesDecrypt(aesKey, payload.rkey).catch(function() { return null; })
+            : Promise.resolve(null);
+          return rkeyPromise.then(function(rkey) {
+            return { data: data, rkey: rkey, keyRaw: raw, salt: payload.salt, it: payload.it };
+          });
+        });
+      });
+    }).catch(function() { return null; });
+  }
+
+  function encodeRemotePayload(dataStr, rkeyStr, keyRawB64, saltB64, it) {
+    return importAesKey(b64ToBytes(keyRawB64)).then(function(aesKey) {
+      var dPromise = aesEncrypt(aesKey, dataStr);
+      var rPromise = rkeyStr ? aesEncrypt(aesKey, rkeyStr) : Promise.resolve(null);
+      return Promise.all([dPromise, rPromise]).then(function(r) {
+        return { v: 2, salt: saltB64, it: it, data: r[0], rkey: r[1] };
+      });
+    });
+  }
+
+  // ─── Gist I/O (GitHub primary, Gitee fallback) ──────────────
+  // Public gist: readable without any token (it holds only ciphertext),
+  // writable with a personal access token (gists scope). Returns
+  // { status, payload } — status 0 means network failure.
+  function gistBase(provider) {
+    return provider === "gitee" ? GITEE_API : GITHUB_API;
+  }
+
+  function remoteReadGist(provider, gistId, token) {
+    var headers = {};
+    if (token) headers["Authorization"] = "Bearer " + token;
+    return fetch(gistBase(provider) + "/" + gistId, { headers: headers }).then(function(res) {
+      if (!res.ok) return { status: res.status, payload: null };
+      return res.json().then(function(json) {
+        var content = json && json.files && json.files[DATA_FILE] && json.files[DATA_FILE].content;
+        var payload = null;
+        try { payload = content ? JSON.parse(content) : null; } catch (e) { payload = null; }
+        return { status: 200, payload: payload };
+      });
+    }).catch(function() {
+      return { status: 0, payload: null };
+    });
+  }
+
+  function remoteWriteGist(provider, gistId, token, payload) {
+    var files = {};
+    files[DATA_FILE] = { content: JSON.stringify(payload) };
+    var body = JSON.stringify({ description: "brownlu-blog data", files: files });
+    var base = gistBase(provider);
+    function send(url) {
+      return fetch(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+        body: body,
+      });
+    }
+    // Primary: token via Authorization header. Gitee fallback: access_token
+    // query param (some Gitee endpoints only honour the query parameter).
+    return send(base + "/" + gistId).then(function(r) {
+      if (r.ok) return true;
+      if (provider === "gitee" && (r.status === 401 || r.status === 403)) {
+        return send(base + "/" + gistId + "?access_token=" + encodeURIComponent(token))
+          .then(function(r2) { return r2.ok; }).catch(function() { return false; });
+      }
+      return false;
+    }).catch(function() { return false; });
+  }
+
+  // Create the public gist in one request (already containing the payload).
+  function remoteCreateGist(provider, token, payload) {
+    var files = {};
+    files[DATA_FILE] = { content: JSON.stringify(payload) };
+    return fetch(gistBase(provider), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+      body: JSON.stringify({ description: "brownlu-blog data", files: files, public: true }),
+    }).then(function(r) {
+      if (!r.ok) return null;
+      return r.json().then(function(json) { return json && json.id ? json.id : null; });
+    }).catch(function() { return null; });
+  }
+
+  function remoteRead(st) {
+    return remoteReadGist(st.provider, st.id, st.key);
+  }
+  function remoteWrite(st, payload) {
+    return remoteWriteGist(st.provider, st.id, st.key, payload);
+  }
+
+  // ─── Remote sync (startup restore / save) ───────────────────
+  // Startup restore: decrypt the remote record with the stored key material.
+  // Fetches at most once per browser session (quota-friendly); afterwards the
+  // localStorage snapshot is used.
+  function loadGist() {
+    gistData = loadLocal() || defaultGistData();
+    var st = authStore();
+    if (!st.id) return Promise.resolve(gistData);
+    if (sessionStorage.getItem("auth-loaded") === "1") return Promise.resolve(gistData);
+    return remoteRead(st).then(function(r) {
+      sessionStorage.setItem("auth-loaded", "1");
+      if (!r || !r.payload) return gistData;
+      return decodeRemotePayload(r.payload, null).then(function(res) {
+        if (!res) return gistData;
+        gistData = res.data;
+        if (res.rkey && res.rkey !== st.key) { st.key = res.rkey; authWriteStore(st); }
+        saveLocal(gistData);
+        return gistData;
+      });
+    });
+  }
+
+  // Save: always writes a freshly encrypted v2 payload.
+  function saveGist(data) {
+    var st = authStore();
+    if (!st.id || !st.key || !st.keyB64) { saveLocal(data); return Promise.resolve(true); }
+    return encodeRemotePayload(JSON.stringify(data), st.key, st.keyB64, st.salt, st.it).then(function(payload) {
+      return remoteWrite(st, payload).then(function(ok) {
+        if (ok) saveLocal(data);
+        return ok;
+      });
+    });
+  }
+
+  function hasGist() { return !!authStore().id; }
+
+  // ─── Auth actions ───────────────────────────────────────────
+  // token optional: needed only when the gist is not publicly readable.
+  // Tries GitHub first, falls back to Gitee (gist IDs are opaque strings).
+  function authLogin(gistId, password, token) {
+    function attempt(provider) {
+      return remoteReadGist(provider, gistId, token || null).then(function(r) {
+        if (r.status === 0) return { error: "login: network error (check connection)" };
+        if (r.status === 401 || r.status === 403) return { error: "login: read denied — check the token or make the gist public" };
+        if (!r.payload) return { notFound: true };
+        return decodeRemotePayload(r.payload, password).then(function(res) {
+          if (!res) {
+            if (!r.payload.v) return { error: "login: gist is empty — run sync-setup first" };
+            return { error: "login: incorrect password" };
+          }
+          var st = { provider: provider, user: "root", id: gistId, key: token || res.rkey || null };
+          st.keyB64 = bytesToB64(new Uint8Array(res.keyRaw));
+          st.salt = res.salt; st.it = res.it;
+          authWriteStore(st);
+          gistData = res.data;
+          saveLocal(gistData);
+          localStorage.setItem("logged-in", "true");
+          return { user: st.user };
+        });
+      });
+    }
+    return attempt("github").then(function(res) {
+      if (res && res.notFound) return attempt("gitee");
+      return res;
+    }).then(function(res) {
+      if (res && res.notFound) return { error: "login: no record found for " + gistId };
+      return res;
+    }).catch(function() {
+      return { error: "login: network error" };
+    });
+  }
+
+  function authLogout() {
+    authClearStore();
+    localStorage.removeItem("logged-in");
+    gistData = null;
+  }
+
+  // Setup: create a fresh public gist holding the encrypted initial payload.
+  // If gistId is given, reuse it (PATCH) instead of creating a new one.
+  function authSetup(provider, token, gistId, password) {
+    var salt = randomB64(16);
+    return deriveKeyRaw(password, salt, AUTH_PBKDF2_ITER).then(function(raw) {
+      var keyRawB64 = bytesToB64(new Uint8Array(raw));
+      return encodeRemotePayload(JSON.stringify(defaultGistData()), token, keyRawB64, salt, AUTH_PBKDF2_ITER).then(function(payload) {
+        var ready = gistId
+          ? remoteWriteGist(provider, gistId, token, payload).then(function(ok) { return ok ? gistId : null; })
+          : remoteCreateGist(provider, token, payload);
+        return ready.then(function(id) {
+          if (!id) return false;
+          gistData = defaultGistData();
+          saveLocal(gistData);
+          authWriteStore({
+            provider: provider,
+            user: authUser() || "root",
+            id: id, key: token, salt: salt, it: AUTH_PBKDF2_ITER, keyB64: keyRawB64,
+          });
+          localStorage.setItem("logged-in", "true");
+          return true;
+        });
+      });
+    });
+  }
+</script>

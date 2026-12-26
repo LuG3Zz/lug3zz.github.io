@@ -11,32 +11,179 @@ for (const post of posts) {
 }
 const sorted = [...tags.entries()].sort((a, b) => b[1] - a[1]);
 const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
-const tagColors = ["var(--green)","var(--yellow)","var(--red)","var(--blue)","var(--cyan)","#ff33aa","#aa33ff","var(--dim)"];
-let cloudHtml = '<div style="display:flex;flex-wrap:wrap;gap:0.6rem;align-items:center;line-height:1.6;padding:0.5rem 0;">';
-for (let i = 0; i < sorted.length; i++) {
-  const [tag, count] = sorted[i];
-  const pct = count / maxCount;
-  const fs = 0.75 + pct * 1.0;
-  const color = tagColors[i % tagColors.length];
-  const weight = pct > 0.6 ? "bold" : "normal";
-  const opacity = 0.55 + pct * 0.45;
-  cloudHtml += '<a href="/tags/' + tag + '" style="font-size:' + fs.toFixed(2) + 'rem;color:' + color + ';font-weight:' + weight + ';opacity:' + opacity.toFixed(2) + ';text-decoration:none;border:1px solid transparent;border-radius:4px;padding:0.15rem 0.5rem;transition:all 0.15s;white-space:nowrap;" onmouseover="this.style.borderColor=\'' + color + '\';this.style.background=\'rgba(255,255,255,0.05)\'" onmouseout="this.style.borderColor=\'transparent\';this.style.background=\'transparent\'">' + tag + ' <span style="font-size:0.65rem;color:var(--dim);">(' + count + ')</span></a>';
-}
-cloudHtml += '</div>';
 ---
 
 <Layout title="tags">
   <div style="margin-bottom: 0.5rem;">
-    <span style="color: var(--green);">[guest@brownlu-blog]</span>
+    <span style="color: var(--green);">[</span><span class="prompt-user-display" style="color: var(--yellow);">guest</span><span style="color: var(--dim);">@brownlu-blog]</span>
     <span style="color: var(--dim);"> ~ $ </span>
-    <span>ls /tags</span>
+    <span>ls /tags --wordcloud</span>
   </div>
 
-  <p style="margin-bottom: 1rem; color: var(--dim);">total {sorted.length}</p>
+  <h2 class="divider-title">tags --wordcloud</h2>
 
-  <div class="section-box" set:html={cloudHtml}></div>
+  <!-- 主渲染：wordcloud2.js（canvas，python wordcloud 同源算法） -->
+    <div id="wordcloud-box" style="width:100%;height:380px;">
+  <!-- 兜底：wordcloud2.js 加载失败时的纯列表 -->
+    <div id="wc-fallback" class="tag-cloud">
+      {sorted.map(([tag, count]) => (
+        <a class="cloud-tag" href={"/tags/" + tag}>
+          <span style="color:var(--dim);">#</span>{tag}
+          <span style="color:var(--dim);font-size:0.65em;">({count})</span>
+        </a>
+      ))}
+    </div>
+  </div>
+
+  <div style="margin-top: 1rem; color: var(--dim); font-size: 0.8125rem;">
+    total <span style="color: var(--fg-bright);">{sorted.length}</span> tags · <span style="color: var(--fg-bright);">{posts.length}</span> posts · wordcloud2.js · <span id="wc-state" style="color:var(--yellow);">waiting</span> · 点击词条进入标签页
+  </div>
 
   <div style="margin-top: 1rem;">
     <a href="/blog" class="tag" style="font-size: 0.875rem;">← back to /blog</a>
   </div>
+<style>
+  #wordcloud-box canvas {
+    display: block;
+    margin: 0 auto;
+  }
+  .tag-cloud {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 0.9rem;
+    align-items: baseline;
+    line-height: 1.9;
+    padding: 0.5rem 0.25rem;
+  }
+  .cloud-tag {
+    text-decoration: none;
+    color: var(--fg);
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0.15rem 0.5rem;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .cloud-tag:hover {
+    background: rgba(255, 255, 255, 0.05);
+    border-color: var(--border);
+  }
+</style>
+<script is:inline src="https://cdn.jsdelivr.net/npm/wordcloud@1.2.2/src/wordcloud2.js"></script>
+<script is:inline define:vars={{ cloudData: sorted.map(([t, c], i) => ({ t, c, pct: c / maxCount, rank: i })) }}>
+(function() {
+  var box = document.getElementById("wordcloud-box");
+  var fallback = document.getElementById("wc-fallback");
+  if (!box) return;
+
+  function themeVar(name) {
+    var v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || "#888888";
+  }
+  // 频次分层配色：No.1 绿 → No.2 黄 → No.3 青 → 高频蓝 → 长尾前景色
+  function tierColor(word) {
+    var rec = null;
+    for (var i = 0; i < cloudData.length; i++) if (cloudData[i].t === word) { rec = cloudData[i]; break; }
+    var pct = rec ? rec.pct : 0;
+    if (rec && rec.rank === 0) return themeVar("--green");
+    if (rec && rec.rank === 1) return themeVar("--yellow");
+    if (rec && rec.rank === 2) return themeVar("--cyan");
+    if (pct >= 0.3) return themeVar("--blue");
+    return themeVar("--fg");
+  }
+  function fontWeight(word) {
+    var rec = null;
+    for (var i = 0; i < cloudData.length; i++) if (cloudData[i].t === word) { rec = cloudData[i]; break; }
+    return rec && rec.rank < 3 ? "bold" : "normal";
+  }
+
+  function renderFallback() {
+    if (fallback) fallback.style.display = "flex";
+    box.style.display = "none";
+  }
+
+  var stateEl = document.getElementById("wc-state");
+  function setState(t) { if (stateEl) stateEl.textContent = t; }
+
+  var wcT0 = Date.now();
+  function drawCloud() {
+    // SPA 到达时 CDN 脚本是异步插入的，可能晚于本脚本——轮询等待 3s 再降级
+    if (typeof window.WordCloud !== "function") {
+      if (Date.now() - wcT0 < 3000) { setState("waiting"); setTimeout(drawCloud, 200); return; }
+      setState("fallback (CDN unreachable)");
+      renderFallback();
+      return;
+    }
+    if (fallback) fallback.style.display = "none";
+    setState("drawing");
+    box.style.display = "block";
+    box.innerHTML = "";
+    var canvas = document.createElement("canvas");
+    canvas.width = box.clientWidth || 760;
+    canvas.height = box.clientHeight || 380;
+    box.appendChild(canvas);
+    var list = cloudData.map(function(d) {
+      // 权重归一 4–10
+      return [d.t, 4 + d.pct * 6];
+    });
+    // 字号随画布宽度自适应：960px 画布上最大词约 60px，小屏等比缩小
+    var W = canvas.width;
+    window.WordCloud(canvas, {
+      list: list,
+      weightFactor: function(weight) { return weight * (W / 960) * 6; },
+      fontFamily: getComputedStyle(document.body).fontFamily || "monospace",
+      color: function(word) { return tierColor(word); },
+      fontWeight: function(word) { return fontWeight(word); },
+      backgroundColor: "transparent",
+      rotateRatio: 0.35,
+      minRotation: -Math.PI / 2,
+      maxRotation: Math.PI / 2,
+      gridSize: 3,
+      shape: "rectangular",
+      ellipticity: 1,
+      click: function(item) {
+        var tag = item && item[0];
+        if (tag && typeof spaNavigate === "function") spaNavigate("/tags/" + tag);
+        else if (tag) window.location.href = "/tags/" + tag;
+      },
+    });
+    // wordcloud2 异步渲染——轮询确认词条真的画上去了
+    var check = 0;
+    var checker = setInterval(function() {
+      check++;
+      var canvas = box.querySelector("canvas");
+      var drawn = false;
+      if (canvas) {
+        try {
+          var ctx2 = canvas.getContext("2d");
+          var W2 = canvas.width, H2 = canvas.height;
+          var tiles = [[0.5, 0.5], [0.35, 0.45], [0.65, 0.45], [0.35, 0.65], [0.65, 0.65], [0.2, 0.3], [0.8, 0.3], [0.2, 0.75], [0.8, 0.75]];
+          for (var ti = 0; ti < tiles.length && !drawn; ti++) {
+            var tx = Math.max(0, Math.floor(W2 * tiles[ti][0]) - 50);
+            var ty = Math.max(0, Math.floor(H2 * tiles[ti][1]) - 25);
+            var d = ctx2.getImageData(tx, ty, 100, 50).data;
+            for (var i2 = 0; i2 < d.length; i2 += 4) { if (d[i2 + 3] > 0) { drawn = true; break; } }
+          }
+        } catch (e) { drawn = true; }
+      }
+      if (drawn) { setState("canvas ✓"); clearInterval(checker); }
+      else if (check > 40) { setState("canvas empty — fallback"); clearInterval(checker); renderFallback(); }
+    }, 200);
+  }
+
+  // 主题切换时按新主题色重绘
+  new MutationObserver(drawCloud).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
+  // 窗口尺寸变化重绘
+  var rt;
+  window.addEventListener("resize", function() {
+    clearTimeout(rt);
+    rt = setTimeout(drawCloud, 250);
+  });
+
+  drawCloud();
+})();
+</script>
 </Layout>
+
+
+

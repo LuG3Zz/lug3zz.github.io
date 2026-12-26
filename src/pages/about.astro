@@ -4,35 +4,24 @@ import Layout from "../layouts/Layout.astro";
 
 <Layout title="about">
   <div style="margin-bottom: 0.5rem;">
-    <span style="color: var(--green);">[guest@brownlu-blog]</span>
+    <span style="color: var(--green);">[</span><span class="prompt-user-display" style="color: var(--yellow);">guest</span><span style="color: var(--dim);">@brownlu-blog]</span>
     <span style="color: var(--dim);"> ~ $ </span>
     <span>whoami</span>
   </div>
 
-  <pre style="background: none; border: none; padding: 0; margin-bottom: 1.5rem; line-height: 1.4; font-size: 0.75rem;">
-<span style="color:var(--dim);">           .-------------------------:      </span><span style="color:var(--fg-bright);">brownlu@cachyos-x8664</span>
-<span style="color:var(--dim);">          .+=========================.      </span><span style="color:var(--dim);">---------------------</span>
-<span style="color:var(--yellow);">         :++===++==================-       :++-           </span><span style="color:var(--blue);">OS:</span><span style="color:var(--fg);"> CachyOS x86_64</span>
-<span style="color:var(--yellow);">        :*++====+++++=============-        .==:           </span><span style="color:var(--blue);">Host:</span><span style="color:var(--fg);"> 20T1S81T00 (ThinkPad T14s Gen 1)</span>
-<span style="color:var(--yellow);">       -*+++=====+***++==========:                        </span><span style="color:var(--blue);">Kernel:</span><span style="color:var(--fg);"> Linux 7.0.2-2-cachyos</span>
-<span style="color:var(--yellow);">      =*++++========------------:                         </span><span style="color:var(--blue);">Uptime:</span><span style="color:var(--fg);"> 4 hours, 53 mins</span>
-<span style="color:var(--green);">     =*+++++=====-                     ...                </span><span style="color:var(--blue);">Packages:</span><span style="color:var(--fg);"> 1163 (pacman)</span>
-<span style="color:var(--green);">   .+*+++++=-===:                    .=+++=:              </span><span style="color:var(--blue);">Shell:</span><span style="color:var(--fg);"> fish 4.6.0</span>
-<span style="color:var(--green);">  :++++=====-==:                     -*****+              </span><span style="color:var(--blue);">Display:</span><span style="color:var(--fg);"> 1920x1080 14" 60Hz</span>
-<span style="color:var(--fg-bright);"> :++========-=.                      .=+**+.              </span><span style="color:var(--blue);">WM:</span><span style="color:var(--fg);"> mango (Wayland)</span>
-<span style="color:var(--fg-bright);">.+==========-.                          .                 </span><span style="color:var(--blue);">Theme:</span><span style="color:var(--fg);"> adw-gtk3 [GTK3]</span>
-<span style="color:var(--cyan);"> :+++++++====-                                .--==-.     </span><span style="color:var(--blue);">Font:</span><span style="color:var(--fg);"> Noto Sans 10pt [GTK3]</span>
-<span style="color:var(--cyan);">  :++==========.                             :+++++++:    </span><span style="color:var(--blue);">Cursor:</span><span style="color:var(--fg);"> capitaine</span>
-<span style="color:var(--cyan);">   .-===========.                            =*****+*+    </span><span style="color:var(--blue);">Terminal:</span><span style="color:var(--fg);"> ghostty 1.3.1</span>
-<span style="color:var(--cyan);">    .-===========:                           .+*****+:    </span><span style="color:var(--blue);">Terminal Font:</span><span style="color:var(--fg);"> Maple Mono NF CN 12pt</span>
-<span style="color:var(--dim);">      -=======++++:::::::::::::::::::::::::-:  .---:      </span><span style="color:var(--blue);">CPU:</span><span style="color:var(--fg);"> Intel i7-10510U (8) @ 4.90 GHz</span>
-<span style="color:var(--dim);">       :======++++====+++******************=.             </span><span style="color:var(--blue);">GPU:</span><span style="color:var(--fg);"> Intel UHD Graphics</span>
-<span style="color:var(--dim);">        :=====+++==========++++++++++++++*-               </span><span style="color:var(--blue);">Memory:</span><span style="color:var(--fg);"> 5.53 GiB / 15.40 GiB (36%)</span>
-<span style="color:var(--dim);">         .====++==============++++++++++*-                </span><span style="color:var(--blue);">Disk:</span><span style="color:var(--fg);"> 46.20 GiB / 100.00 GiB (46%)</span>
-<span style="color:var(--dim);">          .===+==================+++++++:                 </span><span style="color:var(--blue);">Battery:</span><span style="color:var(--fg);"> 84% [Discharging]</span>
-<span style="color:var(--dim);">           .-=======================+++:                  </span><span style="color:var(--blue);">Locale:</span><span style="color:var(--fg);"> zh_CN.UTF-8</span>
-<span style="color:var(--dim);">             ..........................
-  </pre>
+  <h2 class="divider-title">scenes --gallery</h2>
+  <div style="display:flex;flex-wrap:wrap;gap:1rem;margin-bottom:1.5rem;">
+    {["aurora-fjord", "tokyo-rain", "night-highway", "saturn-rise", "misty-forest", "volcano-night"].map((name) => (
+      <div class="scene-card" style="width:calc(33.33% - 0.7rem);min-width:200px;">
+        <ascii-art piece={name} style="width:100%;"></ascii-art>
+        <div class="tree-connector" aria-hidden="true" style="display:block;margin-top:0.35rem;font-size:0.7rem;">├─ {name}</div>
+      </div>
+    ))}
+  </div>
+  <div style="color:var(--dim);font-size:0.75rem;margin-bottom:1.5rem;">
+    共 35 个场景 · 命令行输入 <span style="color:var(--green);">ascii &lt;piece&gt;</span> 可播放全部 236 个动画
+  </div>
+
 
   <p style="margin-bottom: 1rem;">
     Hello. I'm <strong style="color: var(--fg-bright);">brownlu</strong> — a developer who
@@ -69,6 +58,20 @@ import Layout from "../layouts/Layout.astro";
     <div><span class="tag">site</span> <a href="https://lug3zz.github.io">lug3zz.github.io</a></div>
   </div>
 </Layout>
+
+<style>
+  .scene-card {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.5rem;
+    background: var(--bg);
+    overflow: hidden;
+  }
+  .scene-card ascii-art {
+    display: block;
+    border-radius: 4px;
+  }
+</style>
 
 <script>
 (function() {

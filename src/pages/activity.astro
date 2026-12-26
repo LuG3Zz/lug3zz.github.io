@@ -57,9 +57,28 @@ const totalExtLinks = posts.reduce((sum, p) => {
 }, 0);
 const withSeries = posts.filter(p => p.data.series).length;
 
+// big-text headline: total posts rendered as ASCII block digits
+const DIGIT_FONT = {
+  "0": ["███", "█ █", "█ █", "█ █", "███"],
+  "1": [" █ ", "██ ", " █ ", " █ ", "███"],
+  "2": ["███", "  █", "███", "█  ", "███"],
+  "3": ["███", "  █", "███", "  █", "███"],
+  "4": ["█ █", "█ █", "███", "  █", "  █"],
+  "5": ["███", "█  ", "███", "  █", "███"],
+  "6": ["███", "█  ", "███", "█ █", "███"],
+  "7": ["███", "  █", "  █", "  █", "  █"],
+  "8": ["███", "█ █", "███", "█ █", "███"],
+  "9": ["███", "█ █", "███", "  █", "███"],
+};
+const bigPosts = String(totalPosts).split("")
+  .map(ch => DIGIT_FONT[ch] || ["   ", "   ", "   ", "   ", "   "])
+  .reduce((rows, glyph) => rows.map((line, i) => line + " " + glyph[i]), ["", "", "", "", ""])
+  .join("\n");
+
 // Yearly distribution
 const years = [...new Set(posts.map(p => p.data.date.getFullYear()))].sort((a, b) => b - a);
 const yearCounts = years.map(y => ({ year: y, count: posts.filter(p => p.data.date.getFullYear() === y).length }));
+const maxYear = Math.max(1, ...yearCounts.map(yc => yc.count));
 
 // Weekday distribution
 const wdNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -69,6 +88,16 @@ for (const p of posts) {
   wdCounts[p.data.date.getDay()]++;
 }
 const maxWd = Math.max(...wdCounts);
+const yearChartOpts = JSON.stringify({
+  title: "posts by year",
+  labels: yearCounts.map(yc => String(yc.year)),
+  datasets: [{ name: "posts", values: yearCounts.map(yc => yc.count) }],
+});
+const wdChartOpts = JSON.stringify({
+  title: "posts by weekday",
+  labels: wdNames,
+  datasets: [{ name: "posts", values: wdCounts }],
+});
 
 // Cumulative posts over time
 const sortedPosts = [...posts].sort((a, b) => a.data.date.valueOf() - b.data.date.valueOf());
@@ -94,6 +123,23 @@ for (const p of posts) {
     dayPosts.get(key).push(p);
   }
 }
+
+// ASCII uptime bar — one character per week over the past 52 weeks
+const UPTIME_WEEKS = 52;
+const weekMs = 7 * 86400000;
+const start52 = new Date(now.valueOf() - UPTIME_WEEKS * weekMs);
+const weekly = new Array(UPTIME_WEEKS).fill(0);
+for (const p of posts) {
+  const diff = p.data.date.valueOf() - start52.valueOf();
+  if (diff >= 0) weekly[Math.min(UPTIME_WEEKS - 1, Math.floor(diff / weekMs))]++;
+}
+const maxWeek = Math.max(1, ...weekly);
+const uptimeLevels = ["░", "▒", "▓", "█"];
+const uptimeHtml = weekly.map((c, i) => {
+  const lvl = c === 0 ? 0 : Math.min(3, Math.ceil((c / maxWeek) * 3));
+  const opacity = c === 0 ? 0.35 : 1;
+  return '<span style="color:var(--green);opacity:' + opacity + ';" title="week ' + (i + 1) + ': ' + c + ' posts">' + uptimeLevels[lvl] + '</span>';
+}).join("") + '<span style="color:var(--dim);margin-left:0.75rem;">▁ low → █ high</span>';
 
 const start = new Date(year, 0, 1);
 const end = new Date(year, 11, 31);
@@ -298,9 +344,14 @@ lineHtml += lineLabelsBottom + "</svg>";
 
 <Layout title="activity">
   <div style="margin-bottom:0.5rem;">
-    <span style="color:var(--green);">[guest@brownlu-blog]</span>
+    <span style="color:var(--green);">[</span><span class="prompt-user-display" style="color:var(--yellow);">guest</span><span style="color:var(--dim);">@brownlu-blog]</span>
     <span style="color:var(--dim);"> ~ $ </span>
     <span>activity --stats</span>
+  </div>
+
+  <div style="margin-bottom:1.5rem;display:flex;align-items:flex-end;gap:1rem;flex-wrap:wrap;">
+    <pre style="margin:0;background:none;border:none;padding:0;color:var(--green);font-size:0.55rem;line-height:1.15;text-shadow:0 0 8px rgba(51,255,51,0.3);white-space:pre;" set:html={bigPosts}></pre>
+    <div style="color:var(--dim);font-size:0.75rem;padding-bottom:0.4rem;">posts published</div>
   </div>
 
   <!-- ─── Stats Overview ──────────────── -->
@@ -334,45 +385,30 @@ lineHtml += lineLabelsBottom + "</svg>";
     </div>
   </div>
 
-  <!-- ─── Tables: Year / Weekday / Content ──── -->
+  <!-- ─── ASCII uptime bar ─────────────── -->
+  <div class="section-box">
+    <div class="sec-head">$ uptime (52w)</div>
+    <pre style="margin:0;background:none;border:none;padding:0;font-size:0.9rem;line-height:1.6;letter-spacing:1px;overflow-x:auto;" set:html={uptimeHtml}></pre>
+  </div>
+
+  <!-- ─── Tables: bar-chart pieces (real data) ──── -->
   <div class="section-box">
     <div class="sec-head">$ tables</div>
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:1rem;font-size:0.75rem;">
-      <div>
-        <div style="color:var(--dim);margin-bottom:0.4rem;">by year</div>
-        {yearCounts.map(({ year: y, count: c }) => (
-          <div style="display:flex;align-items:center;gap:0.5rem;margin-bottom:2px;">
-            <a href={"/archive#year-" + y} style="color:var(--yellow);width:3.5rem;text-decoration:none;">{y}</a>
-            <div style="flex:1;height:10px;background:var(--bg);border:1px solid var(--border);border-radius:2px;overflow:hidden;">
-              <div style={{ height: '100%', width: Math.round((c / Math.max(...yearCounts.map(yc => yc.count))) * 100) + '%', background: 'var(--green)', borderRadius: '1px' }}></div>
-            </div>
-            <span style="color:var(--dim);min-width:2rem;text-align:right;">{c}</span>
-          </div>
-        ))}
-        <div style="border-top:1px dashed var(--border);margin-top:0.35rem;padding-top:0.35rem;display:flex;gap:1rem;">
-          <span style="color:var(--dim);">series: {seriesCount}</span>
-          <span style="color:var(--dim);">series posts: {withSeries}</span>
-        </div>
+    <div style="display:flex;gap:1.5rem;flex-wrap:wrap;align-items:flex-start;justify-content:space-around;">
+      <div style="flex:1;min-width:260px;">
+        <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">by year</div>
+        <ascii-art class="ascii-data-piece" piece="bar-chart" options={yearChartOpts}></ascii-art>
       </div>
-      <div>
-        <div style="color:var(--dim);margin-bottom:0.4rem;">by weekday</div>
-        {wdCounts.map((c, i) => (
-          <div style="display:flex;align-items:center;margin-bottom:2px;">
-            <span style="color:var(--yellow);width:2.5rem;">{wdNames[i]}</span>
-            <div style="flex:1;height:10px;background:var(--bg);border:1px solid var(--border);border-radius:2px;overflow:hidden;">
-              <div style={{ height: '100%', width: Math.round((c / maxWd) * 100) + '%', background: wdColors[i], borderRadius: '1px' }}></div>
-            </div>
-            <span style="color:var(--dim);margin-left:4px;min-width:1.5rem;text-align:right;">{c}</span>
-          </div>
-        ))}
+      <div style="flex:1;min-width:260px;">
+        <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">by weekday</div>
+        <ascii-art class="ascii-data-piece" piece="bar-chart" options={wdChartOpts}></ascii-art>
       </div>
-      <div>
-        <div style="color:var(--dim);margin-bottom:0.4rem;">content</div>
-        <div style="line-height:1.8;">
-          <div><span style="color:var(--yellow);"></span> <span style="color:var(--dim);">cover images:</span> <span>{withCover}/{totalPosts}</span></div>
-          <div><span style="color:var(--dim);">links:</span> <span>{totalLinks}</span> <span style="color:var(--dim);">(external: {totalExtLinks})</span></div>
-        </div>
-      </div>
+    </div>
+    <div style="border-top:1px dashed var(--border);margin-top:0.75rem;padding-top:0.75rem;display:flex;gap:2rem;flex-wrap:wrap;font-size:0.75rem;color:var(--dim);">
+      <span>series: <span style="color:var(--fg);">{seriesCount}</span></span>
+      <span>series posts: <span style="color:var(--fg);">{withSeries}</span></span>
+      <span>cover images: <span style="color:var(--fg);">{withCover}/{totalPosts}</span></span>
+      <span>links: <span style="color:var(--fg);">{totalLinks}</span> (ext: {totalExtLinks})</span>
     </div>
   </div>
 
@@ -396,7 +432,7 @@ lineHtml += lineLabelsBottom + "</svg>";
       </div>
       <div style="text-align:center;">
         <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">cumulative posts</div>
-        <div set:html={lineHtml}></div>
+        <pre id="cum-sparkline" class="ascii-piece" style="margin:0;"></pre>
       </div>
     </div>
   </div>
@@ -416,3 +452,18 @@ lineHtml += lineLabelsBottom + "</svg>";
     </ul>
   </div>
 </Layout>
+
+<script is:inline define:vars={{ cumValues: cumData.map(c => c.count) }}>
+// kit sparkline — real cumulative data via esm.sh (CDN, no build step)
+Promise.all([
+  import("https://esm.sh/ascii.rest@0.4.0/kit"),
+  import("https://esm.sh/ascii.rest@0.4.0"),
+]).then(function(m) {
+  var host = document.getElementById("cum-sparkline");
+  if (!host) return;
+  m[1].mount(host, m[0].sparkline(JSON.parse(JSON.stringify(cumValues)), { label: "posts" }));
+}).catch(function() {
+  var host = document.getElementById("cum-sparkline");
+  if (host) host.textContent = "(sparkline unavailable)";
+});
+</script>

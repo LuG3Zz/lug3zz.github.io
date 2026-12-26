@@ -1,0 +1,220 @@
+---
+// 登录弹窗：终端风格模态框。
+// 已配置（sync-config.gistId 非空）时只需输入密码；
+// 未配置时显示一次性 setup 表单（token + 密码）。
+---
+
+<div id="login-overlay" class="login-overlay">
+  <div class="login-box">
+    <div class="window-titlebar">
+      <span class="win-dot win-dot-red"></span>
+      <span class="win-dot win-dot-yellow"></span>
+      <span class="win-dot win-dot-green"></span>
+      <span class="win-title" id="login-title">login</span>
+    </div>
+
+    <div id="login-logged" class="login-logged" style="display:none;">
+      <div style="margin-bottom:0.75rem;">logged in as <span id="login-logged-user" style="color:var(--green);"></span></div>
+      <button id="login-logout-btn" class="login-btn" style="background:transparent;color:var(--yellow);border-color:var(--yellow);">logout</button>
+    </div>
+
+    <div id="login-form">
+      <div class="login-row" id="login-row-provider">
+        <span class="login-label">provider</span>
+        <select id="login-provider" class="login-input">
+          <option value="github">github</option>
+          <option value="gitee">gitee</option>
+        </select>
+      </div>
+      <div class="login-row" id="login-row-token">
+        <span class="login-label">token</span>
+        <input id="login-token" class="login-input" type="password" spellcheck="false" autocomplete="off" placeholder="gists scope PAT" />
+      </div>
+      <div class="login-row">
+        <span class="login-label">password</span>
+        <input id="login-pwd" class="login-input" type="password" spellcheck="false" autocomplete="off" />
+      </div>
+      <div class="login-row" id="login-row-pwd2">
+        <span class="login-label">confirm</span>
+        <input id="login-pwd2" class="login-input" type="password" spellcheck="false" autocomplete="off" />
+      </div>
+      <div id="login-error" class="login-error" style="display:none;"></div>
+      <button id="login-submit" class="login-btn">login</button>
+    </div>
+
+    <div id="login-setup-done" style="display:none;">
+      <div style="color:var(--green);margin-bottom:0.5rem;">✅ setup done</div>
+      <div style="margin-bottom:0.75rem;">gist id: <code id="login-gist-id" style="color:var(--yellow);word-break:break-all;"></code>
+        <button id="login-copy-gist" class="login-btn" style="padding:0.15rem 0.5rem;font-size:0.7rem;display:inline-block;">copy</button>
+      </div>
+      <div style="color:var(--dim);font-size:0.7rem;line-height:1.6;">
+        把该 ID 填入 src/data/sync-config.js 并重新构建部署，
+        其他设备即可仅凭密码登录。
+      </div>
+      <button id="login-done-close" class="login-btn" style="margin-top:0.75rem;">close</button>
+    </div>
+  </div>
+</div>
+
+<style>
+  .login-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.65);
+    z-index: 1000;
+  }
+  .login-overlay.show { display: flex; align-items: center; justify-content: center; }
+  .login-box {
+    width: min(340px, 92vw);
+    background: var(--bg);
+    border: 1px solid var(--green);
+    border-radius: 6px;
+    box-shadow: 0 0 24px rgba(51, 255, 51, 0.2);
+    padding: 0 1rem 1rem;
+    font-family: var(--font-mono);
+    color: var(--fg);
+  }
+  .login-box .window-titlebar { margin: 0 -1rem 1rem; }
+  .login-row { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.6rem; }
+  .login-label { color: var(--dim); font-size: 0.75rem; min-width: 4.5rem; }
+  .login-input {
+    flex: 1;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.35rem 0.5rem;
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    outline: none;
+  }
+  .login-input:focus { border-color: var(--green); box-shadow: 0 0 6px rgba(51, 255, 51, 0.15); }
+  .login-error { color: var(--red); font-size: 0.75rem; margin-bottom: 0.5rem; }
+  .login-btn {
+    background: var(--bg);
+    border: 1px solid var(--green);
+    border-radius: 4px;
+    padding: 0.35rem 1.2rem;
+    color: var(--green);
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    cursor: pointer;
+  }
+  .login-btn:hover { box-shadow: 0 0 8px rgba(51, 255, 51, 0.3); }
+  .login-btn[disabled] { opacity: 0.5; cursor: wait; }
+  .login-logged { padding: 0.25rem 0; font-size: 0.8125rem; }
+</style>
+
+<script is:inline>
+  var loginCfg = null;
+  function loginReadCfg() {
+    if (loginCfg) return loginCfg;
+    var el = document.getElementById("sync-config");
+    try { loginCfg = el ? JSON.parse(el.textContent) : { provider: "github", gistId: "" }; } catch (e) { loginCfg = { provider: "github", gistId: "" }; }
+    return loginCfg;
+  }
+
+  function openLoginDialog() {
+    var cfg = loginReadCfg();
+    var ov = document.getElementById("login-overlay");
+    var isSetup = !cfg.gistId;
+    document.getElementById("login-logged").style.display = isAuthed() ? "block" : "none";
+    document.getElementById("login-logged-user").textContent = authUser() || "root";
+    document.getElementById("login-form").style.display = isAuthed() ? "none" : "block";
+    document.getElementById("login-setup-done").style.display = "none";
+    // 模式切换：已配置 → 纯密码；未配置 → 一次性 setup 表单
+    ["login-row-provider", "login-row-token", "login-row-pwd2"].forEach(function(id) {
+      document.getElementById(id).style.display = isSetup ? "flex" : "none";
+    });
+    document.getElementById("login-title").textContent = isSetup ? "first-time setup" : "login";
+    document.getElementById("login-submit").textContent = isSetup ? "setup" : "login";
+    var err = document.getElementById("login-error");
+    err.style.display = "none"; err.textContent = "";
+    ov.classList.add("show");
+    setTimeout(function() {
+      (isSetup ? document.getElementById("login-token") : document.getElementById("login-pwd")).focus();
+    }, 50);
+  }
+
+  function closeLoginDialog() {
+    document.getElementById("login-overlay").classList.remove("show");
+  }
+
+  function loginDialogError(msg) {
+    var err = document.getElementById("login-error");
+    err.textContent = msg; err.style.display = "block";
+  }
+
+  function loginDialogBusy(busy, label) {
+    var btn = document.getElementById("login-submit");
+    btn.disabled = busy;
+    btn.textContent = busy ? "..." : label;
+  }
+
+  function submitLoginDialog() {
+    var cfg = loginReadCfg();
+    var isSetup = !cfg.gistId;
+    var pwd = document.getElementById("login-pwd").value;
+    if (isAuthed()) return;
+    if (!pwd) { loginDialogError("password required"); return; }
+    if (isSetup) {
+      var token = document.getElementById("login-token").value;
+      var pwd2 = document.getElementById("login-pwd2").value;
+      var provider = document.getElementById("login-provider").value;
+      if (!token) { loginDialogError("token required (one-time setup)"); return; }
+      if (pwd !== pwd2) { loginDialogError("passwords do not match"); return; }
+      loginDialogBusy(true, "setup");
+      authSetup(provider, token, null, pwd).then(function(ok) {
+        loginDialogBusy(false, "setup");
+        if (!ok) { loginDialogError("setup failed (check token / gists scope)"); return; }
+        document.getElementById("login-form").style.display = "none";
+        document.getElementById("login-setup-done").style.display = "block";
+        document.getElementById("login-gist-id").textContent = authStore().id;
+        updatePrompt(); renderProfile();
+        showToast("sync setup done, logged in");
+      });
+    } else {
+      loginDialogBusy(true, "login");
+      authLogin(cfg.gistId, pwd).then(function(res) {
+        loginDialogBusy(false, "login");
+        if (res.error) { loginDialogError(res.error); return; }
+        closeLoginDialog();
+        document.getElementById("login-pwd").value = "";
+        updatePrompt(); renderTodos(); renderProfile();
+        refreshPageUserLabels();
+        showToast("login: welcome, " + res.user);
+      });
+    }
+  }
+
+  (function() {
+    document.getElementById("login-submit").addEventListener("click", submitLoginDialog);
+    document.getElementById("login-logout-btn").addEventListener("click", function() {
+      authLogout();
+      closeLoginDialog();
+      updatePrompt();
+      refreshPageUserLabels();
+      var el = document.getElementById("info-left");
+      if (el) el.style.display = "none";
+      renderProfile();
+      showToast("logged out");
+    });
+    document.getElementById("login-done-close").addEventListener("click", closeLoginDialog);
+    document.getElementById("login-copy-gist").addEventListener("click", function() {
+      navigator.clipboard.writeText(document.getElementById("login-gist-id").textContent).then(function() { showToast("gist id copied"); });
+    });
+    document.getElementById("login-overlay").addEventListener("click", function(e) {
+      if (e.target === this) closeLoginDialog();
+    });
+    document.addEventListener("keydown", function(e) {
+      var ov = document.getElementById("login-overlay");
+      if (!ov.classList.contains("show")) return;
+      if (e.key === "Escape") closeLoginDialog();
+      if (e.key === "Enter" && document.activeElement && document.activeElement.classList.contains("login-input")) {
+        e.preventDefault();
+        submitLoginDialog();
+      }
+    });
+  })();
+</script>

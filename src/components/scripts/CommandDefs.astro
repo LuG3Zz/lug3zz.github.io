@@ -32,7 +32,7 @@
     } else if (sub === "bio") {
       var text = parts.slice(2).join(" ");
       if (!text) { showToast("Usage: profile bio <text>"); return; }
-      if (localStorage.getItem("logged-in") === "true" && gistData) {
+      if (isAuthed() && gistData) {
         gistData.bio = text;
         gistMutate("bio updated", renderProfile);
       } else {
@@ -49,13 +49,17 @@
   commands.weather = function(parts) {
     var city = parts.slice(1).join(" ");
     if (!city) {
-      var cur = localStorage.getItem("weather-city");
-      showToast(cur ? "weather: " + cur + " (type 'weather <city>' to change)" : "weather: auto (type 'weather <city>' to set)");
+      var saved = null;
+      try { saved = JSON.parse(localStorage.getItem("weather-city")); } catch (e) {}
+      showToast(saved && saved.name ? "weather: " + saved.name + " (type 'weather <city>' to change)" : "weather: auto (type 'weather <city>' to set)");
       return;
     }
-    localStorage.setItem("weather-city", city);
-    fetchWeather("https://wttr.in/" + encodeURIComponent(city) + "?format=j1&lang=zh");
-    showToast("weather set to: " + city);
+    geocodeCity(city, function(hit) {
+      if (!hit) { showToast("weather: city not found: " + city); return; }
+      localStorage.setItem("weather-city", JSON.stringify(hit));
+      fetchWeatherAt(hit.lat, hit.lng, hit.name);
+      showToast("weather set to: " + hit.name);
+    });
   };
 
   commands.theme = function(parts) {
@@ -76,7 +80,7 @@
     spaNavigate("/scripts/" + script);
   };
 
-  commands.help = function(parts) { showToast("cat | cd | tag | grep | series | theme | login | todo | pomo | clear"); };
+  commands.help = function(parts) { showToast("cat | cd | tag | grep | series | theme | login | logout | sync-setup | todo | pomo | clear"); };
 
   commands.clear = function(parts) {
     hideSuggestions();
@@ -127,10 +131,27 @@
     showGrepResults(q);
   };
 
+  // ascii <piece> — play any of the 236 ascii.rest pieces in a modal
+  commands.ascii = function(parts) {
+    var name = parts[1];
+    if (!name) { showToast("Usage: ascii <piece> — try: donut | aurora | doom-fire | starfield | tesseract"); return; }
+    openAsciiModal(name);
+  };
+
   commands.fortune = function(parts) {
-    var qs = JSON.parse(document.getElementById("fortune-data").textContent);
-    var q = qs[Math.floor(Math.random() * qs.length)];
-    showToast('"' + q.text + '"' + (q.author ? " \u2014 " + q.author : ""));
+    showToast("fortune: fetching...");
+    fetch("https://v1.hitokoto.cn/?c=i&c=k&c=d")
+      .then(function(r) { return r.json(); })
+      .then(function(j) {
+        var src = [j.from_who, j.from].filter(Boolean).join(" · ");
+        showToast("\u201c" + j.hitokoto + "\u201d" + (src ? " \u2014 " + src : ""));
+        if (!j.hitokoto) throw new Error("empty");
+      })
+      .catch(function() {
+        var qs = JSON.parse(document.getElementById("fortune-data").textContent);
+        var q = qs[Math.floor(Math.random() * qs.length)];
+        showToast('"' + q.text + '"' + (q.author ? " \u2014 " + q.author : ""));
+      });
   };
 
   commands.zen = function(parts) { toggleMode("data-zen", "zen mode on", "zen mode off"); };
@@ -251,68 +272,54 @@
     showToast("page saved as .txt");
   };
 
-  commands["gist-setup"] = function(parts) {
-    var gpat = parts[1], ggid = parts[2], gpw = parts[3];
-    if (!gpat || !ggid || !gpw) { showToast("Usage: gist-setup <pat> <gistId> <password>"); return; }
-    localStorage.setItem("gist-pat", gpat);
-    localStorage.setItem("gist-id", ggid);
-    sha256(gpw).then(function(hash) {
-      var setupData = defaultGistData();
-      setupData.passwordHash = hash;
-      setupData.encryptedPat = xorEncrypt(gpat, hash);
-      localStorage.setItem("gist-key", hash);
-      saveGist(setupData).then(function(ok) {
-        if (ok) { gistData = setupData; localStorage.setItem("logged-in", "true"); updatePrompt(); renderProfile(); showToast("gist setup done, logged in"); }
-        else showToast("gist-setup: failed");
-      });
-    });
+  // sync-setup [github|gitee] <token> <password>          — auto-create a public gist
+  // sync-setup [github|gitee] <token> <gistId> <password> — reuse an existing gist
+  commands["sync-setup"] = function(parts) {
+    var rest = parts.slice(1);
+    var provider = "github";
+    if (rest[0] === "gitee" || rest[0] === "github") provider = rest.shift();
+    var token = rest[0], gpw = rest[rest.length - 1];
+    var gistId = rest.length >= 3 ? rest[1] : null;
+    if (!token || !gpw || (gistId && gistId === gpw)) { showToast("Usage: sync-setup [github|gitee] <token> [gistId] <password>"); return; }
+    showToast("sync-setup: creating encrypted gist (" + provider + ")...");
+    authSetup(provider, token, gistId, gpw).then(function(ok) {
+      if (ok) { updatePrompt(); renderProfile(); showToast("sync setup done, logged in (gist: " + authStore().id + ")"); }
+      else showToast("sync-setup: failed (check token, needs gists scope)");
+    }).catch(function() { showToast("sync-setup: network error"); });
   };
 
+  // login（无参数）→ 打开弹窗；带参数 → CLI 登录（备用入口）
   commands.login = function(parts) {
-    if (parts.length < 3) { showToast("Usage: login <username> <password>"); return; }
-    var username = parts[1], password = parts.slice(2).join(" ");
-    findGistByUser(username).then(function(result) {
-      if (!result) { showToast("login: no gist found for " + username); return; }
-      localStorage.setItem("gist-id", result.id);
-      sha256(password).then(function(hash) {
-        fetchGistJson(result.id).then(function(payload) {
-          if (!payload) { showToast("login: failed to fetch gist"); return; }
-          if (payload.v === 1 && payload.h) {
-            if (hash !== payload.h) { showToast("login: incorrect password"); return; }
-            var data = payload.d ? JSON.parse(xorDecrypt(payload.d, hash)) : null;
-            if (!data) { showToast("login: failed to decrypt data"); return; }
-            localStorage.setItem("gist-key", hash);
-            gistData = data;
-          } else {
-            if (hash !== payload.passwordHash) { showToast("login: incorrect password"); return; }
-            gistData = payload;
-          }
-          localStorage.setItem("logged-in", "true");
-          if (gistData.encryptedPat) {
-            var decPat = xorDecrypt(gistData.encryptedPat, hash);
-            localStorage.setItem("gist-pat", decPat);
-          }
-          localStorage.setItem("gist-user", username);
-          updatePrompt(); renderTodos(); renderProfile();
-          showToast("login: welcome, " + username);
-        });
-      });
+    if (parts.length === 1) { openLoginDialog(); return; }
+    if (parts.length < 3) { showToast("Usage: login <gistId> <password> [token]"); return; }
+    var gistId = parts[1], password, token = null;
+    if (parts.length === 3) password = parts[2];
+    else { password = parts.slice(2, -1).join(" "); token = parts[parts.length - 1]; }
+    showToast("login: authenticating...");
+    authLogin(gistId, password, token).then(function(res) {
+      if (res.error) { showToast(res.error); return; }
+      updatePrompt(); renderTodos(); renderProfile(); refreshPageUserLabels();
+      showToast("login: welcome, " + res.user);
     });
   };
 
   commands.logout = function(parts) {
-    localStorage.removeItem("logged-in");
-    localStorage.removeItem("gist-key");
+    authLogout();
     updatePrompt();
+    refreshPageUserLabels();
     var el = document.getElementById("info-left");
     if (el) el.style.display = "none";
+    var body = document.getElementById("todo-body");
+    if (body) body.textContent = "";
+    var head = document.getElementById("todo-head");
+    if (head) head.style.display = "none";
     renderProfile();
     showToast("logged out");
   };
 
   commands.todo = function(parts) {
     if (!gistData) { ensureData(); }
-    if (localStorage.getItem("logged-in") !== "true") { showToast("todo: login first"); return; }
+    if (!isAuthed()) { showToast("todo: login first"); return; }
     if (!gistData.todos) gistData.todos = [];
     var sub = (parts[1] || "").toLowerCase();
     var rest = parts.slice(2).join(" ").trim();
@@ -405,7 +412,7 @@
 
   commands.habit = function(parts) {
     if (!gistData) { ensureData(); }
-    if (localStorage.getItem("logged-in") !== "true") { showToast("habit: login first"); return; }
+    if (!isAuthed()) { showToast("habit: login first"); return; }
     if (!gistData.habits || Array.isArray(gistData.habits)) gistData.habits = {};
     var hsub = (parts[1] || "").toLowerCase(), hrest = parts.slice(2).join(" ").trim();
     if (!hsub || hsub === "list") {
@@ -467,7 +474,7 @@
 
   commands.mood = function(parts) {
     if (!gistData) { ensureData(); }
-    if (localStorage.getItem("logged-in") !== "true") { showToast("mood: login first"); return; }
+    if (!isAuthed()) { showToast("mood: login first"); return; }
     if (!gistData.moods) gistData.moods = {};
     var val = parseInt(parts[1]);
     if (parts[1] === "calendar") { renderMoodCalendar(); }
@@ -485,7 +492,7 @@
 
   commands.post = function(parts) {
     if (!gistData) { ensureData(); }
-    if (localStorage.getItem("logged-in") !== "true") { showToast("post: login first"); return; }
+    if (!isAuthed()) { showToast("post: login first"); return; }
     if (!gistData.posts) gistData.posts = [];
     var sub = (parts[1] || "").toLowerCase();
     var rest = parts.slice(2).join(" ").trim();
@@ -575,7 +582,7 @@
     else showToast("command not found: " + name + ". Type 'help'");
   }
 
-  var commands_list = ["activity","archive","cat","cd","clear","dashboard","date","downloads","focus","fortune","get","gist-setup","grep","habit","help","login","logout","ls","matrix","mood","music","night","pomodoro","pomo","post","rand","save","scripts","series","tag","theme","tip","todo","travel","uptime","weather","whoami","zen"];
+  var commands_list = ["activity","archive","cat","cd","clear","dashboard","date","downloads","focus","fortune","ascii","get","sync-setup","grep","habit","help","login","logout","ls","matrix","mood","music","night","pomodoro","pomo","post","rand","save","scripts","series","tag","theme","tip","todo","travel","uptime","weather","whoami","zen"];
   var suggestions = document.getElementById("cmd-suggestions");
 
   var tabMatches = [];
@@ -614,6 +621,7 @@
     profile: ["avatar", "bio"],
     theme: THEMES,
     grep: null,
+    ascii: ["donut","aurora","doom-fire","starfield","black-hole","synthwave","fireworks","tesseract","matrix-rain","cachyos"],
   };
 
   // Inline grep

@@ -1,7 +1,9 @@
 ---
 import { readFileSync } from "fs";
 import { join } from "path";
+import { createCipheriv, pbkdf2Sync, randomBytes } from "node:crypto";
 import { getCollection } from "astro:content";
+import { experimental_AstroContainer as AstroContainer } from "astro/container";
 import Layout from "../../layouts/Layout.astro";
 import { readingTime } from "../../utils/readingTime";
 
@@ -16,6 +18,31 @@ export async function getStaticPaths() {
 const { post } = Astro.props;
 const { Content } = await post.render();
 
+// Password-protected posts: encrypt the fully rendered HTML at build time.
+// The plaintext body never reaches the built page — the client decrypts it
+// with AES-GCM only after the user enters the correct password.
+const PBKDF2_ITERATIONS = 200000;
+let lockedPayload = null;
+if (post.data.password) {
+  const container = await AstroContainer.create();
+  const renderedHtml = await container.renderToString(Content);
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const key = pbkdf2Sync(post.data.password, salt, PBKDF2_ITERATIONS, 32, "sha256");
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(renderedHtml, "utf8"),
+    cipher.final(),
+    cipher.getAuthTag(),
+  ]);
+  lockedPayload = JSON.stringify({
+    s: salt.toString("base64"),
+    i: iv.toString("base64"),
+    d: encrypted.toString("base64"),
+    it: PBKDF2_ITERATIONS,
+  });
+}
+
 const allPosts = (await getCollection("blog")).filter(p => !p.data.draft);
 let seriesPrev, seriesNext;
 if (post.data.series) {
@@ -28,6 +55,7 @@ if (post.data.series) {
 }
 const rawMd = readFileSync(join(process.cwd(), "src/content/blog", post.id), "utf-8");
 const downloadUri = "data:text/markdown;charset=utf-8," + encodeURIComponent(rawMd);
+const isLongArticle = rawMd.replace(/\s/g, "").length > 3000;
 
 // Parse headings from markdown for server-side TOC (skip code blocks)
 const headingLines = [];
@@ -44,7 +72,7 @@ for (const l of rawMd.split("\n")) {
 
 <Layout title={post.data.title}>
   <div style="margin-bottom: 0.5rem;">
-    <span style="color: var(--green);">[guest@brownlu-blog]</span>
+    <span style="color: var(--green);">[</span><span class="prompt-user-display" style="color: var(--yellow);">guest</span><span style="color: var(--dim);">@brownlu-blog]</span>
     <span style="color: var(--dim);"> ~ $ </span>
     <span>cat {post.slug}.md</span>
   </div>
@@ -53,14 +81,17 @@ for (const l of rawMd.split("\n")) {
     <div style="color: var(--dim); font-size: 0.75rem; margin-bottom: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em;">Index</div>
     {headingLines.length > 0 && (
       <ul style="list-style:none;padding:0;margin:0;">
-        {headingLines.map((h) => (
+        {headingLines.map((h, i, arr) => {
+          const connector = h.level === 2 ? (i === arr.length - 1 ? "└─ " : "├─ ") : "   └─ ";
+          return (
           <li style={{ 2: "padding-left:0", 3: "padding-left:1rem" }[h.level] || "padding-left:0"}>
+            <span class="tree-connector" aria-hidden="true" style="display:inline-block;margin-right:0.25rem;">{connector}</span>
             <a href={"#" + h.text.toLowerCase().replace(/\s+/g, "-").replace(/[^\w\u4e00-\u9fff-]/g, "")} style="color:var(--dim);text-decoration:none;display:block;font-size:0.8125rem;line-height:1.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-              {h.level === 3 && <span style="color:var(--dim);margin-right:0.25rem;">└─</span>}
               {h.text}
             </a>
           </li>
-        ))}
+          );
+        })}
       </ul>
     )}
     {headingLines.length === 0 && <span style="color:var(--dim);font-size:0.75rem;">(no headings)</span>}
@@ -73,19 +104,21 @@ for (const l of rawMd.split("\n")) {
     </button>
     {headingLines.length > 0 && (
     <ul class="toc-list" id="toc-list" style="list-style:none;padding:0;margin:0.5rem 0 0 0;display:none;">
-      {headingLines.map((h) => (
+      {headingLines.map((h, i, arr) => {
+        const connector = h.level === 2 ? (i === arr.length - 1 ? "└─ " : "├─ ") : "  └─ ";
+        return (
         <li style={{ 2: "padding-left:0.5rem", 3: "padding-left:1rem" }[h.level] || "padding-left:0"}>
+          <span class="tree-connector" aria-hidden="true" style="margin-right:0.25rem;">{connector}</span>
           <a href={"#" + h.text.toLowerCase().replace(/\s+/g, "-").replace(/[^\w\u4e00-\u9fff-]/g, "")} style="color:var(--dim);text-decoration:none;display:block;font-size:0.8125rem;line-height:1.8;">
-            {h.level === 2 && <span style="color:var(--dim);margin-right:0.25rem;">├─</span>}
-            {h.level === 3 && <span style="color:var(--dim);margin-right:0.25rem;">└─</span>}
             {h.text}
           </a>
         </li>
-      ))}
+        );
+      })}
     </ul>
     )}
   </nav>
-  <h1 style="font-size:1.4rem;margin:0 0 0.75rem;color:var(--fg-bright);line-height:1.3;">{post.data.title}</h1>
+  <h1 class="article-title" style="font-size:1.4rem;margin:0 0 0.75rem;color:var(--fg-bright);line-height:1.3;">{post.data.title}</h1>
   {post.data.description && <div style="color:var(--dim);font-size:0.875rem;margin-bottom:0.75rem;line-height:1.5;">{post.data.description}</div>}
   <div style="margin-bottom: 1rem; color: var(--dim); font-size: 0.8125rem;">
     <span>📖 {readingTime(rawMd)} min read</span>
@@ -102,28 +135,29 @@ for (const l of rawMd.split("\n")) {
     </div>
   )}
   {post.data.password ? (
-    <div id="locked-content" style="display:none;">
-    <div class="article-content" id="article-content" style={post.data.image ? "margin-top:-6rem;position:relative;z-index:1;" : ""}>
-      <Content />
-    </div>
-    </div>
-  ) : (
-    <div class="article-content" id="article-content" style={post.data.image ? "margin-top:-6rem;position:relative;z-index:1;" : ""}>
-      <Content />
-    </div>
-  )}
-  {post.data.password && (
-    <div id="password-form" style="border:1px solid var(--border);border-radius:6px;padding:2rem;text-align:center;margin:2rem 0;" data-password={post.data.password}>
+    <div id="password-form" style="border:1px solid var(--border);border-radius:6px;padding:2rem;text-align:center;margin:2rem 0;" data-enc={lockedPayload} data-long={isLongArticle ? "1" : null}>
       <div style="font-size:2rem;margin-bottom:1rem;">🔒</div>
       <div style="color:var(--dim);margin-bottom:1rem;">This page is password protected</div>
       <input type="password" id="pwd-input" placeholder="enter password" style="background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:0.5rem;color:var(--fg);font-family:var(--font-mono);font-size:0.875rem;outline:none;width:200px;text-align:center;" />
       <button id="pwd-btn" style="display:block;margin:0.75rem auto 0;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:0.4rem 1.5rem;color:var(--green);font-family:var(--font-mono);font-size:0.8125rem;cursor:pointer;">unlock</button>
       <div id="pwd-error" style="color:var(--red);font-size:0.75rem;margin-top:0.5rem;display:none;">wrong password</div>
     </div>
+  ) : (
+    <div class:list={["article-content", { "long-article": isLongArticle }]} id="article-content" style={post.data.image ? "margin-top:-6rem;position:relative;z-index:1;" : ""}>
+      <Content />
+    </div>
   )}
 
 
-  <div style="margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--border);">
+  <h2 class="divider-title">EOF</h2>
+
+  <div style="margin-bottom: 1rem;">
+    <span style="color: var(--green);">[</span><span class="prompt-user-display" style="color: var(--yellow);">guest</span><span style="color: var(--dim);">@brownlu-blog]</span>
+    <span style="color: var(--dim);"> ~ $ </span>
+    <span style="color: var(--dim);">echo "read complete — "</span>
+  </div>
+
+  <div style="margin-top: 1rem; border-top: 1px solid var(--border); padding-top: 1rem;">
     {post.data.tags && post.data.tags.length > 0 && (
       <div style="margin-bottom: 1rem;">
         <span style="color: var(--dim);">tags: </span>
@@ -147,7 +181,7 @@ for (const l of rawMd.split("\n")) {
     <div style="display: flex; gap: 1rem; align-items: center; flex-wrap: wrap;">
       <a href="/blog" style="color: var(--green);">← back to /blog</a>
       <span style="color: var(--dim);">|</span>
-      <a id="dl-link" href={downloadUri} download={post.slug + ".md"} style={post.data.password ? "display:none;color: var(--yellow); font-size: 0.8125rem;" : "color: var(--yellow); font-size: 0.8125rem;"}>↓ download .md</a>
+      {!post.data.password && <a id="dl-link" href={downloadUri} download={post.slug + ".md"} style="color: var(--yellow); font-size: 0.8125rem;">↓ download .md</a>}
     </div>
   </div>
 </Layout>
