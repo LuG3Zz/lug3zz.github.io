@@ -2,13 +2,13 @@
   // ascii.rest 组件中心：npm 包 + Astro 打包，运行时零 CDN 依赖。
   // 静态 piece（全站通用）直接打包；场景/彩蛋按需懒加载（代码分块）。
   import { mount } from "ascii.rest";
-  import glitch from "ascii.rest/pieces/glitch";
-  import marquee from "ascii.rest/pieces/marquee";
-  import notFound from "ascii.rest/pieces/not-found";
-  import calendar from "ascii.rest/pieces/calendar";
-  import digitalClock from "ascii.rest/pieces/digital-clock";
-  import barChart from "ascii.rest/pieces/bar-chart";
-  import archLinux from "ascii.rest/pieces/arch-linux";
+  import * as glitch from "ascii.rest/pieces/glitch";
+  import * as marquee from "ascii.rest/pieces/marquee";
+  import * as notFound from "ascii.rest/pieces/not-found";
+  import * as calendar from "ascii.rest/pieces/calendar";
+  import * as digitalClock from "ascii.rest/pieces/digital-clock";
+  import * as barChart from "ascii.rest/pieces/bar-chart";
+  import * as archLinux from "ascii.rest/pieces/arch-linux";
 
   const staticPieces = {
     glitch, marquee,
@@ -38,7 +38,7 @@
     var key = camel(name);
     if (staticPieces[key]) return Promise.resolve(staticPieces[key]);
     if (lazyPieces[name]) {
-      return lazyPieces[name]().then(function(m) { return m.default || m; });
+      return lazyPieces[name]();
     }
     return Promise.reject(new Error("unknown piece: " + name + " (try: donut | aurora-fjord | doom-fire | starfield)"));
   }
