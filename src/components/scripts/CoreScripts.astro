@@ -657,10 +657,20 @@
     ov.querySelector("#ascii-modal-title").textContent = "ascii " + name + " --play";
     var body = ov.querySelector("#ascii-modal-body");
     body.replaceChildren();
-    var el = document.createElement("ascii-art");
-    el.setAttribute("piece", name);
-    el.style.width = "min(88vw, 620px)";
-    body.appendChild(el);
+    var canvas = document.createElement("canvas");
+    canvas.style.width = "min(88vw, 620px)";
+    body.appendChild(canvas);
+    if (window.asciiRest) {
+      window.asciiRest.getPiece(name).then(function(p) {
+        window.asciiRest.mount(canvas, p);
+        setStateAsciiModal(true);
+      }).catch(function(err) {
+        body.innerHTML = '<div style="color:var(--red);font-size:0.75rem;">' + (err && err.message ? err.message : "unknown piece") + '</div>';
+      });
+    } else {
+      body.innerHTML = '<div style="color:var(--dim);font-size:0.75rem;">ascii components not loaded</div>';
+    }
+    function setStateAsciiModal(ok) {}
     ov.classList.add("show");
   }
 

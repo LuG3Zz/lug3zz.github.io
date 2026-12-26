@@ -1,0 +1,88 @@
+<script>
+  // ascii.rest 组件中心：npm 包 + Astro 打包，运行时零 CDN 依赖。
+  // 静态 piece（全站通用）直接打包；场景/彩蛋按需懒加载（代码分块）。
+  import { mount } from "ascii.rest";
+  import glitch from "ascii.rest/pieces/glitch";
+  import marquee from "ascii.rest/pieces/marquee";
+  import notFound from "ascii.rest/pieces/not-found";
+  import calendar from "ascii.rest/pieces/calendar";
+  import digitalClock from "ascii.rest/pieces/digital-clock";
+  import barChart from "ascii.rest/pieces/bar-chart";
+
+  const staticPieces = {
+    glitch, marquee,
+    notfound: notFound,
+    calendar,
+    digitalclock: digitalClock,
+    barchart: barChart,
+  };
+
+  // 懒加载：about 场景画廊 + 命令行 ascii <piece> 彩蛋候选
+  const lazyPieces = {
+    "aurora-fjord": () => import("ascii.rest/pieces/aurora-fjord"),
+    "tokyo-rain": () => import("ascii.rest/pieces/tokyo-rain"),
+    "misty-forest": () => import("ascii.rest/pieces/misty-forest"),
+    "doom-fire": () => import("ascii.rest/pieces/doom-fire"),
+    "starfield": () => import("ascii.rest/pieces/starfield"),
+    "black-hole": () => import("ascii.rest/pieces/black-hole"),
+    "tesseract": () => import("ascii.rest/pieces/tesseract"),
+    "matrix-rain": () => import("ascii.rest/pieces/matrix-rain"),
+    "alpine-dawn": () => import("ascii.rest/pieces/alpine-dawn"),
+    "kyoto-dusk": () => import("ascii.rest/pieces/kyoto-dusk"),
+    "earthrise": () => import("ascii.rest/pieces/earthrise"),
+    "desert-night": () => import("ascii.rest/pieces/desert-night"),
+    "donut": () => import("ascii.rest/pieces/donut"),
+  };
+
+  function camel(n) { return n.replace(/-([a-z])/g, function(_, c) { return c.toUpperCase(); }); }
+
+  function getPiece(name) {
+    var key = camel(name);
+    if (staticPieces[key]) return Promise.resolve(staticPieces[key]);
+    if (lazyPieces[name]) {
+      return lazyPieces[name]().then(function(m) { return m.default || m; });
+    }
+    return Promise.reject(new Error("unknown piece: " + name + " (try: donut | aurora-fjord | doom-fire | starfield)"));
+  }
+
+  // 挂载宿主：<div data-ascii-piece="name" data-ascii-options='{json}'> → 内部建 canvas
+  function mountHost(el) {
+    if (el.dataset.asciiMounted) return;
+    el.dataset.asciiMounted = "1";
+    var name = el.dataset.asciiPiece;
+    var opts = {};
+    try { opts = JSON.parse(el.dataset.asciiOptions || "{}"); } catch (e) {}
+    var canvas = document.createElement("canvas");
+    el.replaceChildren(canvas);
+    getPiece(name).then(function(p) {
+      mount(canvas, p, opts);
+      el.classList.add("ascii-mounted");
+    }).catch(function(err) {
+      console.warn("ascii piece failed:", name, err && err.message);
+    });
+  }
+
+  function mountAll(root) {
+    (root || document).querySelectorAll("[data-ascii-piece]").forEach(mountHost);
+  }
+
+  // 暴露给页面级内联脚本 / 命令行弹窗（真实数据 kit 挂载、动态 piece）
+  window.asciiRest = {
+    mount: mount,
+    kit: function() { return import("ascii.rest/kit"); },
+    getPiece: getPiece,
+    mountInto: function(el, name, opts) {
+      var canvas = document.createElement("canvas");
+      el.replaceChildren(canvas);
+      getPiece(name).then(function(p) { mount(canvas, p, opts || {}); });
+    },
+    mountKitPiece: function(el, piece) {
+      var canvas = document.createElement("canvas");
+      el.replaceChildren(canvas);
+      mount(canvas, piece);
+    },
+    mountAll: mountAll,
+  };
+
+  mountAll(document);
+</script>

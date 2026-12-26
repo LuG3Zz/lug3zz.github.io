@@ -11,9 +11,9 @@ import Layout from "../layouts/Layout.astro";
 
   <h2 class="divider-title">scenes --gallery</h2>
   <div style="display:flex;flex-wrap:wrap;gap:1rem;margin-bottom:1.5rem;">
-    {["aurora-fjord", "tokyo-rain", "night-highway", "saturn-rise", "misty-forest", "volcano-night"].map((name) => (
+    {["aurora-fjord", "tokyo-rain", "misty-forest", "alpine-dawn", "kyoto-dusk", "earthrise"].map((name) => (
       <div class="scene-card" style="width:calc(33.33% - 0.7rem);min-width:200px;">
-        <ascii-art piece={name} style="width:100%;"></ascii-art>
+        <div data-ascii-piece={name}></div>
         <div class="tree-connector" aria-hidden="true" style="display:block;margin-top:0.35rem;font-size:0.7rem;">├─ {name}</div>
       </div>
     ))}

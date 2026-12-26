@@ -4,14 +4,11 @@ import { getCollection } from "astro:content";
 import { readdirSync } from "fs";
 import { join } from "path";
 import { quotes } from "../data/quotes";
+import { execSync } from "node:child_process";
 import syncConfig from "../data/sync-config";
-import Auth from "../components/scripts/Auth.astro";
-import CoreScripts from "../components/scripts/CoreScripts.astro";
-import MusicPlayer from "../components/scripts/MusicPlayer.astro";
-import CommandDefs from "../components/scripts/CommandDefs.astro";
-import TabCompletion from "../components/scripts/TabCompletion.astro";
-import InitScripts from "../components/scripts/InitScripts.astro";
 import LoginDialog from "../components/LoginDialog.astro";
+import SiteScripts from "../components/scripts/SiteScripts.astro";
+import Pieces from "../components/scripts/Pieces.astro";
 const { title } = Astro.props;
 const path = Astro.url.pathname.replace(/\/$/, "") || "/";
 
@@ -23,8 +20,12 @@ const scripts = readdirSync(join(process.cwd(), "public/scripts")).map(f => f.re
 const completionJson = JSON.stringify({ slugs, tags, series, scripts });
 const THEMES = ["terminal","catppuccin","matrix","nord","gruvbox","dracula","tokyo-night","one-dark"];
 
-// Get first commit date for uptime
-const firstCommitDate = "2026-04-28T22:28:26+08:00";
+// Get first commit date for uptime (build-time from git; fallback hardcoded)
+let firstCommitDate = "2026-04-28T22:28:26+08:00";
+try {
+  firstCommitDate = execSync("git log --reverse --format=%aI", { cwd: process.cwd() })
+    .toString().trim().split("\n")[0] || firstCommitDate;
+} catch (_) { /* CI 浅克隆或无 git 时用兜底 */ }
 
 ---
 
@@ -46,9 +47,14 @@ const firstCommitDate = "2026-04-28T22:28:26+08:00";
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{path === "/" ? "HOME" : title} | brownlu-blog</title>
+  <meta name="description" content="brownlu 的终端主题博客——Linux、Web 开发与开源折腾记录。" />
+  <meta property="og:title" content={`${path === "/" ? "HOME" : title} | brownlu-blog`} />
+  <meta property="og:type" content={path === "/" ? "website" : "article"} />
+  <meta property="og:url" content={`https://lug3zz.github.io${path}`} />
+  <meta property="og:image" content="https://lug3zz.github.io/images/avatar.png" />
+  <meta name="twitter:card" content="summary" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💻</text></svg>" />
   <script id="theme-data" type="application/json" set:html={JSON.stringify(THEMES)}></script>
-  <script is:inline type="module" src="https://ascii.rest/ascii.js"></script>
   </head>
 <body>
   <div id="info-left" class="sidebar-panel sidebar-left">
@@ -78,7 +84,7 @@ const firstCommitDate = "2026-04-28T22:28:26+08:00";
         </select>
       </div>
       <div class="header-top">
-        <ascii-art class="ascii-glitch" piece="glitch" options={'{"text":"brownlu"}'}></ascii-art>
+        <div class="ascii-glitch" data-ascii-piece="glitch" data-ascii-options='{"text":"brownlu"}'></div>
         {path === "/" && (
           <div class="weather-box" data-astro-transition-persist>
             <div class="weather-title">$ weather --now</div>
@@ -139,9 +145,7 @@ const firstCommitDate = "2026-04-28T22:28:26+08:00";
     </main>
 
     <footer class="terminal-footer">
-      <div class="ascii-marquee" aria-hidden="true">
-        <ascii-art piece="marquee" options={'{"text":"brownlu-blog · a terminal themed blog · posts · notes · travels · stay curious · powered by astro · ","speed":9}'}></ascii-art>
-      </div>
+      <div class="ascii-marquee" data-ascii-piece="marquee" data-ascii-options='{"text":"brownlu-blog · a terminal themed blog · posts · notes · travels · stay curious · powered by astro · ","speed":9}' aria-hidden="true"></div>
       <div class="terminal-line">
         <span class="prompt-end">$</span>
         <span>echo "EOF"</span>
@@ -169,12 +173,8 @@ const firstCommitDate = "2026-04-28T22:28:26+08:00";
   <script id="completion-data" type="application/json" set:html={completionJson}></script>
   <script id="fortune-data" type="application/json" set:html={JSON.stringify(quotes)}></script>
   <script id="sync-config" type="application/json" set:html={JSON.stringify(syncConfig)}></script>
-<Auth />
-<CoreScripts />
-<MusicPlayer />
-<CommandDefs />
-<TabCompletion />
-<InitScripts />
+<SiteScripts />
+<Pieces />
 <LoginDialog />
 </body>
 </html>

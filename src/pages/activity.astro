@@ -397,11 +397,11 @@ lineHtml += lineLabelsBottom + "</svg>";
     <div style="display:flex;gap:1.5rem;flex-wrap:wrap;align-items:flex-start;justify-content:space-around;">
       <div style="flex:1;min-width:260px;">
         <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">by year</div>
-        <ascii-art class="ascii-data-piece" piece="bar-chart" options={yearChartOpts}></ascii-art>
+        <div class="ascii-data-piece" data-ascii-piece="bar-chart" data-ascii-options={yearChartOpts}></div>
       </div>
       <div style="flex:1;min-width:260px;">
         <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">by weekday</div>
-        <ascii-art class="ascii-data-piece" piece="bar-chart" options={wdChartOpts}></ascii-art>
+        <div class="ascii-data-piece" data-ascii-piece="bar-chart" data-ascii-options={wdChartOpts}></div>
       </div>
     </div>
     <div style="border-top:1px dashed var(--border);margin-top:0.75rem;padding-top:0.75rem;display:flex;gap:2rem;flex-wrap:wrap;font-size:0.75rem;color:var(--dim);">
@@ -455,15 +455,13 @@ lineHtml += lineLabelsBottom + "</svg>";
 
 <script is:inline define:vars={{ cumValues: cumData.map(c => c.count) }}>
 // kit sparkline — real cumulative data via esm.sh (CDN, no build step)
-Promise.all([
-  import("https://esm.sh/ascii.rest@0.4.0/kit"),
-  import("https://esm.sh/ascii.rest@0.4.0"),
-]).then(function(m) {
-  var host = document.getElementById("cum-sparkline");
-  if (!host) return;
-  m[1].mount(host, m[0].sparkline(JSON.parse(JSON.stringify(cumValues)), { label: "posts" }));
-}).catch(function() {
-  var host = document.getElementById("cum-sparkline");
-  if (host) host.textContent = "(sparkline unavailable)";
-});
+var host = document.getElementById("cum-sparkline");
+if (window.asciiRest && host) {
+  window.asciiRest.kit().then(function(kit) {
+    window.asciiRest.mountKitPiece(host, kit.sparkline(JSON.parse(JSON.stringify(cumValues)), { label: "posts" }));
+    host.firstChild && (host.style.color = "var(--green)");
+  }).catch(function() { host.textContent = "(sparkline unavailable)"; });
+} else if (host) {
+  host.textContent = "(sparkline unavailable)";
+}
 </script>

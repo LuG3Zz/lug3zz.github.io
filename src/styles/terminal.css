@@ -540,6 +540,7 @@ html[data-night="true"] .terminal-header .terminal-line,
 html[data-night="true"] .terminal-footer { filter: brightness(0.7) sepia(0.15); transition: filter 0.5s; }
 
 html[data-night="true"] { background: var(--bg); }
+html[data-night="true"] #travel-map .leaflet-tile { filter: invert(1) hue-rotate(180deg) brightness(0.55) contrast(1.1) saturate(0.6); }
 
 html[data-focus="true"] .header-top,
 html[data-focus="true"] nav,
@@ -1116,6 +1117,19 @@ main > *:nth-child(n + 8) { animation-delay: 0.42s; }
 }
 
 /* ─── Code line numbers ──────────────────── */
+/* ─── Code block language label ──────────── */
+pre[data-language]::after {
+  content: attr(data-language);
+  position: absolute;
+  top: 6px;
+  left: 8px;
+  color: var(--dim);
+  font-size: 0.65rem;
+  font-family: var(--font-mono);
+  letter-spacing: 0.05em;
+  pointer-events: none;
+}
+
 pre .line-number {
   color: var(--dim);
   user-select: none;
@@ -1126,4 +1140,25 @@ pre .line-number {
 /* ─── In-page prompt spacing (match header prompt style) ─── */
 .prompt-user-display {
   padding: 0 0.4em;
+}
+
+/* ─── Image lightbox ─────────────────────────────────────── */
+.img-lightbox {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.85);
+  z-index: 1001;
+  cursor: zoom-out;
+}
+.img-lightbox.show {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.img-lightbox img {
+  max-width: 92vw;
+  max-height: 92vh;
+  border: 1px solid var(--border);
+  border-radius: 6px;
 }

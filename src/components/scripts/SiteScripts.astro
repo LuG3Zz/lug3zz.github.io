@@ -1,0 +1,2557 @@
+<script>
+  'use strict';
+  // ═══════ Auth ═══════
+  // ─── Auth module ────────────────────────────────────────────
+  // Single source of truth for login/auth + remote storage.
+  // Backend: GitHub Gist (primary, account already available) or Gitee
+  // 代码片段 (fallback). The gist is world-readable but only ever stores
+  // ciphertext (zero-trust); writes require a personal access token with
+  // the gists scope:
+  //   v2 payload: { v:2, salt, it, data:{iv,d}, rkey:{iv,d} }
+  //     - key derived from the password via PBKDF2-SHA256 (200k iterations)
+  //     - the GCM auth tag doubles as the password verifier
+  //     - `rkey` holds the write credential (Gitee token), encrypted
+  var AUTH_STORE_KEY = "brownlu-auth";
+  var AUTH_PBKDF2_ITER = 200000;
+  var GITHUB_API = "https://api.github.com/gists";
+  var GITEE_API = "https://gitee.com/api/v5/gists";
+  var DATA_FILE = "data.json";
+
+  // ─── Auth store (localStorage) ──────────────────────────────
+  function authReadStore() {
+    try { return JSON.parse(localStorage.getItem(AUTH_STORE_KEY)) || null; } catch (e) { return null; }
+  }
+  function authWriteStore(st) {
+    localStorage.setItem(AUTH_STORE_KEY, JSON.stringify(st));
+  }
+  function authClearStore() {
+    localStorage.removeItem(AUTH_STORE_KEY);
+  }
+
+  function authStore() {
+    var st = authReadStore();
+    if (st) return st;
+    // Clean up pre-refactor Gist keys (old data was discarded, not migrated)
+    var hadLegacy = localStorage.getItem("gist-id") || localStorage.getItem("gist-pat") || localStorage.getItem("gist-key");
+    ["gist-id", "gist-pat", "gist-key", "gist-user"].forEach(function(k) { localStorage.removeItem(k); });
+    if (hadLegacy) localStorage.removeItem("logged-in");
+    return { provider: "github", user: "", id: null, key: null };
+  }
+
+  function isAuthed() { return localStorage.getItem("logged-in") === "true"; }
+  function authUser() { return authStore().user || ""; }
+
+  // ─── Crypto helpers ─────────────────────────────────────────
+  function b64ToBytes(b64) {
+    var bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  function bytesToB64(bytes) {
+    var s = "";
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+  function randomB64(n) {
+    var b = new Uint8Array(n);
+    crypto.getRandomValues(b);
+    return bytesToB64(b);
+  }
+
+  function deriveKeyRaw(password, saltB64, iterations) {
+    return crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"])
+      .then(function(base) {
+        return crypto.subtle.deriveBits(
+          { name: "PBKDF2", salt: b64ToBytes(saltB64), iterations: iterations, hash: "SHA-256" }, base, 256);
+      });
+  }
+  function importAesKey(rawBytes) {
+    return crypto.subtle.importKey("raw", rawBytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  }
+  function aesEncrypt(aesKey, text) {
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, aesKey, new TextEncoder().encode(text)).then(function(ct) {
+      return { iv: bytesToB64(iv), d: bytesToB64(new Uint8Array(ct)) };
+    });
+  }
+  function aesDecrypt(aesKey, blob) {
+    if (!blob || !blob.iv || !blob.d) return Promise.reject(new Error("no blob"));
+    return crypto.subtle.decrypt({ name: "AES-GCM", iv: b64ToBytes(blob.iv) }, aesKey, b64ToBytes(blob.d)).then(function(pt) {
+      return new TextDecoder().decode(pt);
+    });
+  }
+
+  // ─── Remote payload encode/decode ───────────────────────────
+  // Decode a v2 payload into { data, rkey, keyRaw, salt, it } or null when
+  // authentication fails. `password` optional (startup restore uses the key
+  // material stored in the auth store instead).
+  function decodeRemotePayload(payload, password) {
+    if (!payload || payload.v !== 2 || !payload.salt || !payload.data) return Promise.resolve(null);
+    var rawPromise;
+    if (password) rawPromise = deriveKeyRaw(password, payload.salt, payload.it);
+    else {
+      var st = authStore();
+      rawPromise = st.keyB64 ? Promise.resolve(b64ToBytes(st.keyB64)) : null;
+    }
+    if (!rawPromise) return Promise.resolve(null);
+    return rawPromise.then(function(raw) {
+      return importAesKey(raw).then(function(aesKey) {
+        return aesDecrypt(aesKey, payload.data).then(function(json) {
+          var data = JSON.parse(json);
+          var rkeyPromise = payload.rkey
+            ? aesDecrypt(aesKey, payload.rkey).catch(function() { return null; })
+            : Promise.resolve(null);
+          return rkeyPromise.then(function(rkey) {
+            return { data: data, rkey: rkey, keyRaw: raw, salt: payload.salt, it: payload.it };
+          });
+        });
+      });
+    }).catch(function() { return null; });
+  }
+
+  function encodeRemotePayload(dataStr, rkeyStr, keyRawB64, saltB64, it) {
+    return importAesKey(b64ToBytes(keyRawB64)).then(function(aesKey) {
+      var dPromise = aesEncrypt(aesKey, dataStr);
+      var rPromise = rkeyStr ? aesEncrypt(aesKey, rkeyStr) : Promise.resolve(null);
+      return Promise.all([dPromise, rPromise]).then(function(r) {
+        return { v: 2, salt: saltB64, it: it, data: r[0], rkey: r[1] };
+      });
+    });
+  }
+
+  // ─── Gist I/O (GitHub primary, Gitee fallback) ──────────────
+  // Public gist: readable without any token (it holds only ciphertext),
+  // writable with a personal access token (gists scope). Returns
+  // { status, payload } — status 0 means network failure.
+  function gistBase(provider) {
+    return provider === "gitee" ? GITEE_API : GITHUB_API;
+  }
+
+  function remoteReadGist(provider, gistId, token) {
+    var headers = {};
+    if (token) headers["Authorization"] = "Bearer " + token;
+    return fetch(gistBase(provider) + "/" + gistId, { headers: headers }).then(function(res) {
+      if (!res.ok) return { status: res.status, payload: null };
+      return res.json().then(function(json) {
+        var content = json && json.files && json.files[DATA_FILE] && json.files[DATA_FILE].content;
+        var payload = null;
+        try { payload = content ? JSON.parse(content) : null; } catch (e) { payload = null; }
+        return { status: 200, payload: payload };
+      });
+    }).catch(function() {
+      return { status: 0, payload: null };
+    });
+  }
+
+  function remoteWriteGist(provider, gistId, token, payload) {
+    var files = {};
+    files[DATA_FILE] = { content: JSON.stringify(payload) };
+    var body = JSON.stringify({ description: "brownlu-blog data", files: files });
+    var base = gistBase(provider);
+    function send(url) {
+      return fetch(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+        body: body,
+      });
+    }
+    // Primary: token via Authorization header. Gitee fallback: access_token
+    // query param (some Gitee endpoints only honour the query parameter).
+    return send(base + "/" + gistId).then(function(r) {
+      if (r.ok) return true;
+      if (provider === "gitee" && (r.status === 401 || r.status === 403)) {
+        return send(base + "/" + gistId + "?access_token=" + encodeURIComponent(token))
+          .then(function(r2) { return r2.ok; }).catch(function() { return false; });
+      }
+      return false;
+    }).catch(function() { return false; });
+  }
+
+  // Create the public gist in one request (already containing the payload).
+  function remoteCreateGist(provider, token, payload) {
+    var files = {};
+    files[DATA_FILE] = { content: JSON.stringify(payload) };
+    return fetch(gistBase(provider), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+      body: JSON.stringify({ description: "brownlu-blog data", files: files, public: true }),
+    }).then(function(r) {
+      if (!r.ok) return null;
+      return r.json().then(function(json) { return json && json.id ? json.id : null; });
+    }).catch(function() { return null; });
+  }
+
+  function remoteRead(st) {
+    return remoteReadGist(st.provider, st.id, st.key);
+  }
+  function remoteWrite(st, payload) {
+    return remoteWriteGist(st.provider, st.id, st.key, payload);
+  }
+
+  // ─── Remote sync (startup restore / save) ───────────────────
+  // Startup restore: decrypt the remote record with the stored key material.
+  // Fetches at most once per browser session (quota-friendly); afterwards the
+  // localStorage snapshot is used.
+  function loadGist() {
+    gistData = loadLocal() || defaultGistData();
+    var st = authStore();
+    if (!st.id) return Promise.resolve(gistData);
+    if (sessionStorage.getItem("auth-loaded") === "1") return Promise.resolve(gistData);
+    return remoteRead(st).then(function(r) {
+      sessionStorage.setItem("auth-loaded", "1");
+      if (!r || !r.payload) return gistData;
+      return decodeRemotePayload(r.payload, null).then(function(res) {
+        if (!res) return gistData;
+        gistData = res.data;
+        if (res.rkey && res.rkey !== st.key) { st.key = res.rkey; authWriteStore(st); }
+        saveLocal(gistData);
+        return gistData;
+      });
+    });
+  }
+
+  // Save: always writes a freshly encrypted v2 payload.
+  function saveGist(data) {
+    var st = authStore();
+    if (!st.id || !st.key || !st.keyB64) { saveLocal(data); return Promise.resolve(true); }
+    return encodeRemotePayload(JSON.stringify(data), st.key, st.keyB64, st.salt, st.it).then(function(payload) {
+      return remoteWrite(st, payload).then(function(ok) {
+        if (ok) saveLocal(data);
+        return ok;
+      });
+    });
+  }
+
+  function hasGist() { return !!authStore().id; }
+
+  // ─── Auth actions ───────────────────────────────────────────
+  // token optional: needed only when the gist is not publicly readable.
+  // Tries GitHub first, falls back to Gitee (gist IDs are opaque strings).
+  function authLogin(gistId, password, token) {
+    function attempt(provider) {
+      return remoteReadGist(provider, gistId, token || null).then(function(r) {
+        if (r.status === 0) return { error: "login: network error (check connection)" };
+        if (r.status === 401 || r.status === 403) return { error: "login: read denied — check the token or make the gist public" };
+        if (!r.payload) return { notFound: true };
+        return decodeRemotePayload(r.payload, password).then(function(res) {
+          if (!res) {
+            if (!r.payload.v) return { error: "login: gist is empty — run sync-setup first" };
+            return { error: "login: incorrect password" };
+          }
+          var st = { provider: provider, user: "root", id: gistId, key: token || res.rkey || null };
+          st.keyB64 = bytesToB64(new Uint8Array(res.keyRaw));
+          st.salt = res.salt; st.it = res.it;
+          authWriteStore(st);
+          gistData = res.data;
+          saveLocal(gistData);
+          localStorage.setItem("logged-in", "true");
+          return { user: st.user };
+        });
+      });
+    }
+    return attempt("github").then(function(res) {
+      if (res && res.notFound) return attempt("gitee");
+      return res;
+    }).then(function(res) {
+      if (res && res.notFound) return { error: "login: no record found for " + gistId };
+      return res;
+    }).catch(function() {
+      return { error: "login: network error" };
+    });
+  }
+
+  function authLogout() {
+    authClearStore();
+    localStorage.removeItem("logged-in");
+    gistData = null;
+  }
+
+  // Setup: create a fresh public gist holding the encrypted initial payload.
+  // If gistId is given, reuse it (PATCH) instead of creating a new one.
+  function authSetup(provider, token, gistId, password) {
+    var salt = randomB64(16);
+    return deriveKeyRaw(password, salt, AUTH_PBKDF2_ITER).then(function(raw) {
+      var keyRawB64 = bytesToB64(new Uint8Array(raw));
+      return encodeRemotePayload(JSON.stringify(defaultGistData()), token, keyRawB64, salt, AUTH_PBKDF2_ITER).then(function(payload) {
+        var ready = gistId
+          ? remoteWriteGist(provider, gistId, token, payload).then(function(ok) { return ok ? gistId : null; })
+          : remoteCreateGist(provider, token, payload);
+        return ready.then(function(id) {
+          if (!id) return false;
+          gistData = defaultGistData();
+          saveLocal(gistData);
+          authWriteStore({
+            provider: provider,
+            user: authUser() || "root",
+            id: id, key: token, salt: salt, it: AUTH_PBKDF2_ITER, keyB64: keyRawB64,
+          });
+          localStorage.setItem("logged-in", "true");
+          return true;
+        });
+      });
+    });
+  }
+
+
+  // ═══════ CoreScripts ═══════
+  const input = document.getElementById("cmd-input");
+  const toast = document.getElementById("cmd-toast");
+  const toastMsg = document.getElementById("toast-msg");
+
+  function hideToast() {
+    toast.classList.remove("show");
+  }
+
+  function showToast(msg) {
+    toastMsg.textContent = msg;
+    toast.classList.add("show");
+  }
+
+  toast.addEventListener("click", hideToast);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") hideToast();
+  });
+
+  // Weather — Open-Meteo (no key, CORS-friendly; wttr.in is unreachable in CN)
+  var WMO_MAP = {
+    0: ["晴", "\u2600\ufe0f"], 1: ["基本晴", "\ud83c\udf24"], 2: ["局部多云", "\u26c5"], 3: ["阴", "\u2601"],
+    45: ["雾", "\ud83c\udf2b"], 48: ["冻雾", "\ud83c\udf2b"],
+    51: ["毛毛雨", "\ud83c\udf26"], 53: ["毛毛雨", "\ud83c\udf26"], 55: ["毛毛雨", "\ud83c\udf28"],
+    61: ["小雨", "\ud83c\udf27"], 63: ["中雨", "\ud83c\udf27"], 65: ["大雨", "\ud83c\udf27"],
+    66: ["冻雨", "\ud83c\udf27"], 67: ["冻雨", "\ud83c\udf27"],
+    71: ["小雪", "\ud83c\udf28"], 73: ["中雪", "\ud83c\udf28"], 75: ["大雪", "\u2744"], 77: ["雪粒", "\ud83c\udf28"],
+    80: ["阵雨", "\ud83c\udf26"], 81: ["阵雨", "\ud83c\udf27"], 82: ["暴雨", "\u26c8"],
+    85: ["阵雪", "\ud83c\udf28"], 86: ["阵雪", "\ud83c\udf28"],
+    95: ["雷暴", "\u26c8"], 96: ["雷暴冰雹", "\u26c8"], 99: ["雷暴冰雹", "\u26c8"]
+  };
+  var WIND_DIRS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "WNW", "NW", "NNW", "N"];
+  var WIND_ARROWS = ["\u2193", "\u2199", "\u2199", "\u2190", "\u2190", "\u2196", "\u2196", "\u2191", "\u2191", "\u2197", "\u2197", "\u2192", "\u2192", "\u2198", "\u2198", "\u2193"];
+
+  function weatherSpinner(el) {
+    var frames = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f";
+    var idx = 0;
+    var t = setInterval(function() { idx = (idx + 1) % frames.length; el.textContent = frames[idx] + " loading..."; }, 80);
+    return function() { clearInterval(t); };
+  }
+
+  function weatherHtml(city, code, tempC, humidity, windDir, windKmh) {
+    var w = WMO_MAP[code] || WMO_MAP[3];
+    var arrow = WIND_ARROWS[Math.round(windDir / 22.5) % 16];
+    return '<div style="font-size:0.8125rem;">' + w[1] + " " + (city ? "<b>" + city + "</b> · " : "") + w[0] + "</div>" +
+      '<div style="color:var(--dim);font-size:0.75rem;margin-top:2px;">\ud83c\udf21 ' + tempC + "\u00b0C \u00b7 \ud83d\udca7" + humidity + "% \u00b7 " + arrow + " " + Math.round(windKmh) + "km/h</div>";
+  }
+
+  function fetchWeatherAt(lat, lng, city) {
+    var el = document.getElementById("weather-body");
+    if (!el) return;
+    var stopSpin = weatherSpinner(el);
+    fetch("https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lng +
+        "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m&timezone=auto")
+      .then(function(r) { return r.json(); })
+      .then(function(j) {
+        stopSpin();
+        var c = j.current || {};
+        el.innerHTML = weatherHtml(city, c.weather_code, Math.round(c.temperature_2m), c.relative_humidity_2m, c.wind_direction_10m, c.wind_speed_10m);
+      })
+      .catch(function() { stopSpin(); el.textContent = "\u2601 --.-\u00b0C"; });
+  }
+
+  function geocodeCity(name, cb) {
+    fetch("https://geocoding-api.open-meteo.com/v1/search?name=" + encodeURIComponent(name) + "&count=1&language=zh&format=json")
+      .then(function(r) { return r.json(); })
+      .then(function(j) {
+        var hit = j.results && j.results[0];
+        cb(hit ? { name: hit.name + (hit.admin1 && hit.admin1 !== hit.name ? "·" + hit.admin1 : ""), lat: hit.latitude, lng: hit.longitude } : null);
+      }).catch(function() { cb(null); });
+  }
+
+  const weatherEl = document.getElementById("weather-body");
+  if (weatherEl) {
+    var weatherDead = function() { weatherEl.textContent = "\u2601 --.-\u00b0C"; };
+    // 二级兜底：定位被拒/失败时用 IP 粗定位（geojs，无 key）
+    function ipWeatherFallback() {
+      fetch("https://get.geojs.io/v1/ip/geo.json")
+        .then(function(r) { return r.json(); })
+        .then(function(g) {
+          if (!g || !g.latitude) { weatherDead(); return; }
+          var lat = Math.round(parseFloat(g.latitude) * 10) / 10;
+          var lng = Math.round(parseFloat(g.longitude) * 10) / 10;
+          fetchWeatherAt(lat, lng, g.city || "");
+        })
+        .catch(weatherDead);
+    }
+    var savedCity = null;
+    try { savedCity = JSON.parse(localStorage.getItem("weather-city")); } catch (e) {}
+    if (savedCity && savedCity.lat) {
+      fetchWeatherAt(savedCity.lat, savedCity.lng, savedCity.name);
+    } else if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        function(pos) {
+          // Round to ~11km resolution
+          var lat = Math.round(pos.coords.latitude * 10) / 10;
+          var lng = Math.round(pos.coords.longitude * 10) / 10;
+          fetchWeatherAt(lat, lng, "");
+        },
+        ipWeatherFallback,
+        { timeout: 8000, enableHighAccuracy: true }
+      );
+    } else {
+      ipWeatherFallback();
+    }
+  }
+
+  // ─── Gist cloud sync ──────────────────────────
+  var gistData = null;
+
+  function localKey() { return "brownlu-data"; }
+
+  function defaultGistData() {
+    return { todos: [], habits: {}, moods: {}, posts: [], pomodoros: {}, passwordHash: null, encryptedPat: null };
+  }
+
+  function toggleMode(attr, onMsg, offMsg) {
+    var on = document.documentElement.getAttribute(attr) !== "true";
+    document.documentElement.setAttribute(attr, on ? "true" : "false");
+    localStorage.setItem(attr.replace("data-", ""), on ? "true" : "false");
+    showToast(on ? onMsg : offMsg);
+  }
+
+  function applyTheme(name) {
+    document.documentElement.setAttribute("data-theme", name);
+    localStorage.setItem("theme", name);
+    var sel = document.getElementById("theme-select");
+    if (sel) sel.value = name;
+    var ft = document.getElementById("footer-theme");
+    if (ft) ft.textContent = name;
+    if (document.getElementById("info-right")?.classList.contains("visible")) renderProfile();
+  }
+
+  // ─── Data persistence ──────────────────────
+  function loadLocal() {
+    try { return JSON.parse(localStorage.getItem(localKey())) || null; } catch(e) { return null; }
+  }
+
+  function saveLocal(data) {
+    try { localStorage.setItem(localKey(), JSON.stringify(data)); return true; } catch(e) { return false; }
+  }
+
+  function ensureData() {
+    if (!gistData) { gistData = loadLocal() || defaultGistData(); }
+  }
+
+  function updatePrompt() {
+    var el = document.getElementById("prompt-user");
+    if (el) el.textContent = isAuthed() ? (authUser() || "root") : "guest";
+  }
+
+  // Refresh in-page prompt labels (.prompt-user-display) on index-like pages —
+  // SPA navigation replaces <main> without re-running page scripts.
+  function refreshPageUserLabels() {
+    var user = isAuthed() ? (authUser() || "root") : "guest";
+    document.querySelectorAll(".prompt-user-display").forEach(function(el) { el.textContent = user; });
+  }
+
+  // ─── Scramble-decode animation for section titles ──────────
+  function scrambleText(el) {
+    var original = el.getAttribute("data-scramble") || el.textContent;
+    el.setAttribute("data-scramble", original);
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { el.textContent = original; return; }
+    var pool = "!<>-_\\/[]{}=+*^?#";
+    var frame = 0, total = 20;
+    var timer = setInterval(function() {
+      frame++;
+      var reveal = Math.floor(original.length * frame / total);
+      var out = "";
+      for (var i = 0; i < original.length; i++) {
+        out += i < reveal || original[i] === " " || original[i] === "\n" ? original[i] : pool[Math.floor(Math.random() * pool.length)];
+      }
+      el.textContent = out;
+      if (frame >= total) { clearInterval(timer); el.textContent = original; }
+    }, 28);
+  }
+  function scrambleTitles() {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    document.querySelectorAll(".divider-title, .sec-head, .ascii-art, .article-title").forEach(scrambleText);
+  }
+
+  // ─── Data persistence ─────────────────────────────────────
+  // Note: crypto + gist/bin I/O + auth actions live in Auth.astro.
+
+  // ─── Display utilities ─────────────────────
+  function strWidth(s) {
+    var w = 0;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if ((c & 0xfc00) === 0xd800) { w += 2; i++; }
+      else if ((c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3000 && c <= 0x303f) || (c >= 0xff00 && c <= 0xffef) || (c >= 0x2600 && c <= 0x27bf) || c === 0x23f0 || c === 0x23f3) { w += 2; }
+      else { w += 1; }
+    }
+    return w;
+  }
+
+  function rep(ch, n) { var r = ""; for (var i = 0; i < n; i++) r += ch; return r; }
+
+  function wrapBox(lines, title) {
+    var w = 2;
+    for (var i = 0; i < lines.length; i++) { var sw = strWidth(lines[i]); if (sw > w) w = sw; }
+    w = Math.min(w, 60);
+    var r = [];
+    r.push("\u250c" + (title ? "\u2500 " + title + " " + rep("\u2500", Math.max(0, w - strWidth(title) - 3)) : rep("\u2500", w)) + "\u2510");
+    for (var i = 0; i < lines.length; i++) r.push("\u2502" + lines[i] + rep(" ", w - strWidth(lines[i])) + "\u2502");
+    r.push("\u2514" + rep("\u2500", w) + "\u2518");
+    return r;
+  }
+
+  function renderBar(label, value, max, total) {
+    var barW = 15;
+    var filled = max > 0 ? Math.round(value / max * barW) : 0;
+    return " " + label + " " + rep("\u2588", filled) + rep("\u2591", barW - filled) + " " + value + (total ? "/" + total : "");
+  }
+
+  // ─── Todo helpers ──────────────────────────
+  function parseTodoArgs(input) {
+    var parts = input.trim().split(/\s+/);
+    var text = [], priority = "medium", tags = [], dueDate = null;
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === "--high") priority = "high";
+      else if (parts[i] === "--low") priority = "low";
+      else if (parts[i].startsWith("#")) tags.push(parts[i].slice(1));
+      else if (parts[i] === "--due" && parts[i + 1]) { dueDate = parts[i + 1]; i++; }
+      else text.push(parts[i]);
+    }
+    return { text: text.join(" "), priority: priority, tags: tags, dueDate: dueDate };
+  }
+
+  function todoLine(n, t) {
+    var line = (n < 10 ? " " : "") + n + ". " + (t.done ? "[x]" : "[ ]") + " " + t.text;
+    if (t.priority === "high") line += " \u26a0";
+    if (t.priority === "low") line += " \u2193";
+    if (t.tags && t.tags.length) line += " #" + t.tags.join(" #");
+    if (t.dueDate) {
+      var overdue = !t.done && t.dueDate < new Date().toISOString().slice(0, 10);
+      line += " (" + (overdue ? "\u23f0" : "\ud83d\udcc5") + " " + t.dueDate + (overdue ? " OVERDUE" : "") + ")";
+    }
+    return line;
+  }
+
+  function showInTodo(label, html) {
+    var el = document.getElementById("info-left");
+    var head = document.getElementById("todo-head");
+    var body = document.getElementById("todo-body");
+    if (!el || !head || !body) return;
+    head.setAttribute("data-label", label);
+    head.textContent = "[-] " + label;
+    head.style.display = "";
+    body.innerHTML = html;
+    el.classList.add("visible");
+    document.getElementById("left-toggle")?.classList.add("active");
+    alignSidebars();
+    renderProfile();
+  }
+
+  function showInTodoText(label, text) {
+    var el = document.getElementById("info-left");
+    var head = document.getElementById("todo-head");
+    var body = document.getElementById("todo-body");
+    if (!el || !head || !body) return;
+    head.setAttribute("data-label", label);
+    head.textContent = "[-] " + label;
+    head.style.display = "";
+    body.textContent = text;
+    el.classList.add("visible");
+    document.getElementById("left-toggle")?.classList.add("active");
+    alignSidebars();
+    renderProfile();
+  }
+
+  function renderTodos(filter) {
+    if (!gistData || !gistData.todos) return;
+    var todos = gistData.todos;
+    var indices = [];
+    for (var i = 0; i < todos.length; i++) {
+      var t = todos[i];
+      if (filter) {
+        if (filter.tag && (t.tags || []).indexOf(filter.tag) === -1) continue;
+        if (filter.priority && t.priority !== filter.priority) continue;
+        if (filter.overdue) {
+          if (t.done || !t.dueDate || t.dueDate >= new Date().toISOString().slice(0, 10)) continue;
+        }
+      }
+      indices.push(i);
+    }
+    var html = "";
+    for (var di = 0; di < indices.length; di++) {
+      var idx = indices[di];
+      html += escHtml(todoLine(idx + 1, todos[idx]));
+      if (di < indices.length - 1) html += "\n";
+    }
+    var label = "todos";
+    if (filter) {
+      var parts = [];
+      if (filter.tag) parts.push("#" + filter.tag);
+      if (filter.priority) parts.push(filter.priority);
+      if (filter.overdue) parts.push("overdue");
+      if (parts.length) label += " (" + parts.join(", ") + ")";
+    }
+    if (indices.length === 0 && !filter) label += " (empty)";
+    showInTodo(label, html || "(no matches)");
+  }
+
+  function gistMutate(okMsg, afterSave) {
+    return saveGist(gistData).then(function(ok) {
+      if (ok) showToast(okMsg);
+      else showToast("save failed");
+      if (afterSave) afterSave();
+      return ok;
+    });
+  }
+
+  function todoMutate(okMsg) {
+    return gistMutate(okMsg, renderTodos);
+  }
+
+  function renderHabitList() {
+    if (!gistData || !gistData.habits) return;
+    var hkeys = Object.keys(gistData.habits);
+    if (hkeys.length === 0) { showToast("no habits. type: habit add <name>"); return; }
+    var today = new Date().toISOString().slice(0, 10), hlines = [];
+    for (var hi = 0; hi < hkeys.length; hi++) hlines.push((hi + 1) + ". " + (gistData.habits[hkeys[hi]][today] ? "[x]" : "[ ]") + " " + hkeys[hi]);
+    showInTodoText("habits", hlines.join("\n"));
+  }
+
+  function renderPostList() {
+    if (!gistData || !gistData.posts || gistData.posts.length === 0) { showToast("no posts yet. type: post <text>"); return; }
+    var lines = [];
+    for (var pi = 0; pi < Math.min(gistData.posts.length, 10); pi++) {
+      var idx = gistData.posts.length - 1 - pi;
+      var p = gistData.posts[idx];
+      var d = new Date(p.createdAt);
+      lines.push((pi + 1) + ". [" + d.toISOString().slice(0, 10) + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + "] " + p.text);
+    }
+    showInTodoText("posts", lines.join("\n"));
+    showToast("showing " + Math.min(gistData.posts.length, 10) + "/" + gistData.posts.length + " posts");
+  }
+
+  // ─── Panel toggle ──────────────────────────
+  function togglePanel(side) {
+    var panel = document.getElementById("info-" + side);
+    var expand = document.getElementById("expand-" + side);
+    if (!panel) return;
+    panel.classList.toggle("visible");
+    if (expand) expand.style.display = panel.classList.contains("visible") ? "none" : "block";
+    if (panel.classList.contains("visible")) alignSidebars();
+  }
+
+  // ─── Login dialog entry points ────────────────────────────
+  var promptUser = document.getElementById("prompt-user");
+  if (promptUser) {
+    promptUser.style.cursor = "pointer";
+    promptUser.title = "click to login / logout";
+    promptUser.addEventListener("click", function() { openLoginDialog(); });
+  }
+
+  // Todo panel header collapse/expand (moved from inline onclick)
+  var todoHead = document.getElementById("todo-head");
+  if (todoHead) {
+    todoHead.addEventListener("click", function() {
+      var body = document.getElementById("todo-body");
+      if (!body) return;
+      body.style.display = body.style.display === "none" ? "block" : "none";
+      todoHead.textContent = (body.style.display === "none" ? "[+] " : "[-] ") + (todoHead.getAttribute("data-label") || "");
+      todoHead.parentElement.style.padding = body.style.display === "none" ? "0.3rem 0.75rem" : "0.5rem 0.75rem";
+      todoHead.style.marginBottom = body.style.display === "none" ? "0" : "0.25rem";
+    });
+  }
+
+  function expandPanel(side) {
+    var panel = document.getElementById("info-" + side);
+    var expand = document.getElementById("expand-" + side);
+    if (!panel || panel.classList.contains("visible")) return;
+    panel.classList.add("visible");
+    if (expand) expand.style.display = "none";
+    alignSidebars();
+  }
+
+  function getTodoStats() {
+    var todos = gistData.todos || [], archived = gistData.archived || [];
+    var done = todos.filter(function(t) { return t.done; }).length;
+    var pending = todos.filter(function(t) { return !t.done; });
+    var totalDone = done + archived.length;
+    var total = todos.length + archived.length;
+    var byPrio = { high: 0, medium: 0, low: 0 };
+    pending.forEach(function(t) { byPrio[t.priority || "medium"]++; });
+    var byTag = {};
+    todos.forEach(function(t) { (t.tags || []).forEach(function(tag) { byTag[tag] = (byTag[tag] || 0) + 1; }); });
+    var noDue = !todos.some(function(t) { return !t.done && t.dueDate; });
+    return { total: total, totalDone: totalDone, done: done, pending: pending.length, byPrio: byPrio, byTag: byTag, archived: archived.length, noDue: noDue, todos: todos };
+  }
+
+  function getTodoWeek() {
+    var today = new Date(), dayNames = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"], wlines = [];
+    for (var wi = 6; wi >= 0; wi--) {
+      var d = new Date(today); d.setDate(d.getDate() - wi);
+      var dateKey = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+      var tCount = 0;
+      if (gistData.todos) for (var tj = 0; tj < gistData.todos.length; tj++) { var td = gistData.todos[tj]; if (td.createdAt) { var cd = new Date(td.createdAt); if (cd.getFullYear() === d.getFullYear() && cd.getMonth() === d.getMonth() && cd.getDate() === d.getDate()) tCount++; } }
+      var pCount = (gistData.pomodoros && gistData.pomodoros[dateKey]) || 0;
+      wlines.push(" " + (wi === 0 ? "\u2192" : " ") + " " + dayNames[d.getDay()] + " " + String(d.getDate()).padStart(2, " ") + "    todo:" + (tCount || "-") + "  pomo:" + (pCount || "-"));
+    }
+    return wlines;
+  }
+
+  function renderTodoCalendar(year, month) {
+    var el = document.getElementById("info-left");
+    if (!el) return;
+    var today = new Date();
+    var daysInMonth = new Date(year, month + 1, 0).getDate();
+    var firstDay = (new Date(year, month, 1).getDay() + 6) % 7;
+    var monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    var lines = [];
+    lines.push("     " + monthNames[month] + " " + year);
+    lines.push(" Mo Tu We Th Fr Sa Su");
+    var week = "";
+    for (var i = 0; i < firstDay; i++) week += "   ";
+    for (var d = 1; d <= daysInMonth; d++) {
+      var dateKey = year + "-" + String(month + 1).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+      var count = 0;
+      if (gistData.todos) for (var tj = 0; tj < gistData.todos.length; tj++) { var t = gistData.todos[tj]; if (t.createdAt) { var cd = new Date(t.createdAt); if (cd.getFullYear() === year && cd.getMonth() === month && cd.getDate() === d) count++; } }
+      var pomos = (gistData.pomodoros && gistData.pomodoros[dateKey]) || 0;
+      var cell = (d < 10 ? " " : "") + d + " ";
+      if (count > 0 || pomos > 0) {
+        var dots = "";
+        if (count > 0) dots += "\u25cf";
+        if (pomos > 0) dots += "\ud83c\udf4d";
+        cell = (d < 10 ? " " : "") + d + dots.slice(0, 2);
+      }
+      week += cell.length > 3 ? cell.slice(0, 3) : cell;
+      if ((firstDay + d) % 7 === 0 || d === daysInMonth) { lines.push(week); week = ""; }
+    }
+    lines.push(" \u25cf=todo \ud83c\udf4d=pomo");
+    lines.push("");
+    // Show recent items
+    var dayItems = {};
+    for (var di = 0; di < (gistData.todos || []).length; di++) {
+      var t = gistData.todos[di];
+      if (t.createdAt) { var cd = new Date(t.createdAt); var key = cd.getMonth() + "-" + cd.getDate(); if (!dayItems[key]) dayItems[key] = []; dayItems[key].push(t); }
+    }
+    var todayKey = today.getMonth() + "-" + today.getDate();
+    var recentKeys = Object.keys(dayItems).filter(function(k) { return k !== todayKey; }).slice(-3);
+    recentKeys.push(todayKey);
+    var listHtml = "";
+    for (var mi = 0; mi < recentKeys.length; mi++) {
+      var parts = recentKeys[mi].split("-");
+      var month = parseInt(parts[0]), dayN = parseInt(parts[1]);
+      var items = dayItems[recentKeys[mi]] || [];
+      listHtml += '<div style="color:var(--yellow);font-size:0.75rem;margin-bottom:0.25rem;">' + monthNames[month] + " " + dayN + '</div>';
+      for (var j = 0; j < items.length; j++) {
+        var t = items[j];
+        listHtml += '<div style="padding-left:0.5rem;font-size:0.75rem;line-height:1.5;">' + (t.done ? "[x]" : "[ ]") + " " + (t.text) + '</div>';
+      }
+    }
+    showInTodo("calendar", (listHtml ? '<div style="display:flex;gap:1.5rem;align-items:flex-start;"><pre style="margin:0;background:none;border:none;padding:0;font-size:0.8125rem;white-space:pre;">' + lines.join("\n") + '</pre><div style="flex:1;min-width:0;">' + listHtml + '</div></div>' : '<pre style="margin:0;background:none;border:none;padding:0;font-size:0.8125rem;white-space:pre;">' + lines.join("\n") + '</pre>'));
+  }
+
+  function renderMoodCalendar() {
+    var el = document.getElementById("info-left");
+    if (!el || !gistData || !gistData.moods) return;
+    var today = new Date();
+    var year = today.getFullYear(), month = today.getMonth();
+    var daysInMonth = new Date(year, month + 1, 0).getDate();
+    var monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    var firstDay = (new Date(year, month, 1).getDay() + 6) % 7;
+    var moodCh = ["\ud83d\ude1e","\ud83d\ude10","\ud83d\ude42","\ud83d\ude0a","\ud83d\ude04"];
+    var lines = [];
+    lines.push("      " + monthNames[month] + " " + year);
+    lines.push(" Mo Tu We Th Fr Sa Su");
+    var week = "";
+    for (var i = 0; i < firstDay; i++) week += "   ";
+    for (var d = 1; d <= daysInMonth; d++) {
+      var dateKey = year + "-" + String(month + 1).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+      var m = gistData.moods[dateKey];
+      var cell = (d < 10 ? " " : "") + d + " ";
+      if (m >= 1 && m <= 5) cell = moodCh[m - 1] + " ";
+      else if (d === today.getDate()) cell = " \u25cb ";
+      week += cell;
+      if ((firstDay + d) % 7 === 0 || d === daysInMonth) { lines.push(week); week = ""; }
+    }
+    lines.push(" \ud83d\ude1e \ud83d\ude10 \ud83d\ude42 \ud83d\ude0a \ud83d\ude04  \u25cb today no record");
+    showInTodoText("mood", lines.join("\n"));
+  }
+
+  // ─── Image to ASCII ──────────────────────
+  function imageToAscii(url, callback) {
+    var img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = function() {
+      var c = document.createElement('canvas');
+      var w = 48, h = Math.round(img.height / img.width * w * 0.45);
+      c.width = w; c.height = h;
+      var ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      var d = ctx.getImageData(0, 0, w, h).data;
+      var chars = "@%#*+=-:. ", out = "";
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          var i = (y * w + x) * 4;
+          var b = (d[i] + d[i+1] + d[i+2]) / 3;
+          out += chars[Math.floor(b / 255 * (chars.length - 1))];
+        }
+        out += "\n";
+      }
+      callback(out);
+    };
+    img.onerror = function() { callback("(avatar load failed)"); };
+    img.src = url;
+  }
+
+  // ─── Default ASCII avatar by seed ────────
+  function defaultAsciiAvatar(seed) {
+    var avatars = [
+      '    .--.\n   /    \\\n  | o  o |\n  |  __  |\n   \\    /\n    `--\'',
+      '   |\\---/|\n   | o o |\n   \\_ W _/\n     ||\n    (__)',
+      '   .-""""-.\n  /        \\\n |  O    O |\n |    <>   |\n  \\ """" /\n   \'----\'',
+      '    /\\_/\\\n   (=o.o=)\n   ( >.< )\n    "--"',
+      '   ┌─┐ ┌─┐\n   │ │ │ │\n   └─┘ └─┘\n    ────'
+    ];
+    var idx = 0;
+    if (seed) for (var i = 0; i < seed.length; i++) idx = (idx + seed.charCodeAt(i)) % avatars.length;
+    return avatars[idx];
+  }
+
+  // ─── Profile rendering ────────────────────
+  function getThemeFilter() {
+    var green = getComputedStyle(document.documentElement).getPropertyValue('--green').trim();
+    if (!green || green === '#33ff33') return 'grayscale(100%) sepia(100%) hue-rotate(50deg) saturate(300%) brightness(90%) contrast(120%)';
+    var r = parseInt(green.slice(1,3), 16);
+    var g = parseInt(green.slice(3,5), 16);
+    var b = parseInt(green.slice(5,7), 16);
+    var max = Math.max(r,g,b)/255, min = Math.min(r,g,b)/255;
+    r/=255; g/=255; b/=255;
+    var l = (max + min) / 2, s = 0, h = 0;
+    if (max !== min) {
+      var d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+      else if (max === g) h = ((b - r) / d + 2) * 60;
+      else h = ((r - g) / d + 4) * 60;
+    }
+    return 'grayscale(100%) sepia(100%) hue-rotate(' + (h - 35) + 'deg) saturate(300%) brightness(90%) contrast(120%)';
+  }
+
+  // ─── Typewriter effect ─────────────────────
+  var typeTimer = null;
+  function typeBio(text, elId) {
+    if (typeTimer) { clearTimeout(typeTimer); typeTimer = null; }
+    var el = document.getElementById(elId || "bio-typewriter");
+    if (!el) return;
+    el.textContent = "";
+    el.parentElement.scrollTop = 0;
+    function step(i) {
+      if (i >= text.length) { el.textContent = text; return; }
+      el.textContent = text.slice(0, i + 1);
+      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      var delay = text.charCodeAt(i) > 127 ? 30 : 15 + Math.random() * 20;
+      typeTimer = setTimeout(function() { step(i + 1); }, delay);
+    }
+    step(0);
+  }
+
+  function renderProfile() {
+    var loggedIn = isAuthed();
+    var right = document.getElementById("info-right");
+    if (!right) return;
+    if (!loggedIn) { renderAuthorInfo(); right.style.display = "block"; }
+    else { renderUserProfile(); right.style.display = "block"; }
+    expandPanel("right");
+  }
+
+
+  function renderAuthorInfo() {
+    var bioText = (gistData && gistData.bio) || localStorage.getItem("profile-bio") || "\u559c\u6b22\u5199\u4ee3\u7801\u3001\u6298\u817e\u7ec8\u7aef";
+    var html = '<img src="/images/avatar.png" alt="avatar" style="max-width:100%;height:auto;border-radius:4px;border:1px solid var(--border);margin-bottom:0.5rem;filter:' + getThemeFilter() + ';" />';
+    html += '<div style="border-top:1px dashed var(--border);margin:0.5rem 0;"></div>';
+    html += '<div id="profile-bio" style="font-size:0.75rem;line-height:1.8;">';
+    html += 'author: <span style="color:var(--green)">lug3zz</span><br>';
+    html += '<span id="bio-typewriter" style="color:var(--dim);font-size:0.65rem;"></span><br>';
+    html += '<a href="/about" style="color:var(--blue)">/about</a><br>';
+    html += '<a href="https://github.com/LuG3Zz" style="color:var(--dim);font-size:0.65rem;">github.com/LuG3Zz</a>';
+    html += '</div>';
+    document.getElementById("profile-content").innerHTML = html;
+    typeBio(bioText);
+  }
+
+  function renderUserProfile() {
+    var username = authUser() || "user";
+    var html = '<img src="/images/avatar.png" alt="avatar" style="max-width:100%;height:auto;border-radius:4px;border:1px solid var(--border);margin-bottom:0.5rem;filter:' + getThemeFilter() + ';" />';
+    html += '<div style="border-top:1px dashed var(--border);margin:0.5rem 0;"></div>';
+    html += '<div id="profile-bio" style="font-size:0.75rem;line-height:1.8;">';
+    html += 'user: <span style="color:var(--green)">' + escHtml(username) + '</span><br>';
+    html += 'status: <span style="color:var(--green)">logged in</span><br>';
+    var bioText = (gistData && gistData.bio) || localStorage.getItem("profile-bio");
+    if (bioText) html += '<span id="bio-typewriter" style="color:var(--dim);font-size:0.65rem;"></span><br>';
+    var fEl = document.getElementById("footer-uptime");
+    var uptime = fEl ? fEl.textContent : "--";
+    html += 'uptime: ' + uptime + '<br>';
+    html += 'date: ' + new Date().toISOString().slice(0, 10) + '<br>';
+    html += '</div>';
+    if (gistData) {
+      html += '<div style="border-top:1px dashed var(--border);margin:0.5rem 0;"></div>';
+      html += '<div style="font-size:0.75rem;line-height:1.8;"><span style="color:var(--yellow)">\u2014\u2014 stats \u2014\u2014</span><br>';
+      var todos = gistData.todos || [];
+      var doneTodos = todos.filter(function(t) { return t.done; }).length;
+      html += 'todos: ' + doneTodos + '/' + todos.length + '<br>';
+      var today = new Date().toISOString().slice(0, 10);
+      var habitKeys = gistData.habits ? Object.keys(gistData.habits) : [];
+      var doneHabits = 0;
+      for (var hi = 0; hi < habitKeys.length; hi++) {
+        if (gistData.habits[habitKeys[hi]][today]) doneHabits++;
+      }
+      html += 'habits: ' + doneHabits + '/' + habitKeys.length + '<br>';
+      var pomos = (gistData.pomodoros && gistData.pomodoros[today]) || 0;
+      html += 'pomos: ' + pomos + '<br>';
+      html += '</div>';
+    }
+    document.getElementById("profile-content").innerHTML = html;
+    if (bioText) typeBio(bioText);
+  }
+
+  // ─── Sidebar alignment ────────────────────
+  function alignSidebars() {
+    var nav = document.querySelector('.nav');
+    if (!nav) return;
+    var navBottom = nav.getBoundingClientRect().bottom;
+    ["info-left","info-right","expand-left","expand-right"].forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el && el.style.display !== "none") {
+        el.style.top = navBottom + "px";
+        el.style.height = "calc(100vh - " + navBottom + "px)";
+      }
+    });
+  }
+
+  // ─── ascii.rest piece player modal ─────────
+  function openAsciiModal(name) {
+    var ov = document.getElementById("ascii-modal");
+    if (!ov) {
+      ov = document.createElement("div");
+      ov.id = "ascii-modal";
+      ov.className = "ascii-modal-overlay";
+      ov.innerHTML = '<div class="ascii-modal-box">' +
+        '<div class="ascii-modal-titlebar">' +
+        '<span class="win-dot win-dot-red"></span><span class="win-dot win-dot-yellow"></span><span class="win-dot win-dot-green"></span>' +
+        '<span class="win-title" id="ascii-modal-title"></span>' +
+        '<span id="ascii-modal-close" style="margin-left:auto;color:var(--dim);cursor:pointer;padding:0 0.5rem;" onmouseover="this.style.color=\'var(--red)\'" onmouseout="this.style.color=\'var(--dim)\'">\u2715</span>' +
+        '</div>' +
+        '<div id="ascii-modal-body" class="ascii-piece" style="padding:0.5rem 1rem 1rem;overflow:auto;max-height:70vh;"></div>' +
+        '</div>';
+      document.body.appendChild(ov);
+      ov.addEventListener("click", function(e) { if (e.target === ov) closeAsciiModal(); });
+      ov.querySelector("#ascii-modal-close").addEventListener("click", closeAsciiModal);
+      document.addEventListener("keydown", function(e) { if (e.key === "Escape") closeAsciiModal(); });
+    }
+    ov.querySelector("#ascii-modal-title").textContent = "ascii " + name + " --play";
+    var body = ov.querySelector("#ascii-modal-body");
+    body.replaceChildren();
+    var canvas = document.createElement("canvas");
+    canvas.style.width = "min(88vw, 620px)";
+    body.appendChild(canvas);
+    if (window.asciiRest) {
+      window.asciiRest.getPiece(name).then(function(p) {
+        window.asciiRest.mount(canvas, p);
+        setStateAsciiModal(true);
+      }).catch(function(err) {
+        body.innerHTML = '<div style="color:var(--red);font-size:0.75rem;">' + (err && err.message ? err.message : "unknown piece") + '</div>';
+      });
+    } else {
+      body.innerHTML = '<div style="color:var(--dim);font-size:0.75rem;">ascii components not loaded</div>';
+    }
+    function setStateAsciiModal(ok) {}
+    ov.classList.add("show");
+  }
+
+  function closeAsciiModal() {
+    var ov = document.getElementById("ascii-modal");
+    if (ov) ov.classList.remove("show");
+  }
+
+  // ─── Panel focus guard ────────────────────
+  function initPanelFocusGuard() {
+    ["info-left","info-right","info-left-content","info-right-content"].forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el) el.addEventListener("mousedown", function(e) { e.stopPropagation(); });
+    });
+  }
+
+
+
+  // ═══════ MusicPlayer ═══════
+  // ─── Music player ──────────────────────────
+  var musicData = null;
+  var musicLoopMode = 0; // 0=off, 1=all, 2=single
+
+  function ensureMusic() {
+    if (!musicData) {
+      var saved = null;
+      try { saved = JSON.parse(localStorage.getItem("music-session") || "null"); } catch(e) {}
+      musicData = { playlist: [], currentIndex: -1, audio: null, ctx: null, analyser: null, animId: null, volume: 0.8 };
+      if (saved && saved.playlist && saved.playlist.length) {
+        musicData.playlist = saved.playlist;
+        musicData.currentIndex = typeof saved.currentIndex === "number" ? saved.currentIndex : -1;
+      }
+      musicLoopMode = parseInt(localStorage.getItem("music-loop")) || 0;
+    }
+  }
+
+  function musicSaveSession() {
+    if (!musicData) return;
+    try {
+      localStorage.setItem("music-session", JSON.stringify({ playlist: musicData.playlist, currentIndex: musicData.currentIndex }));
+      localStorage.setItem("music-loop", String(musicLoopMode));
+    } catch(e) {}
+  }
+
+  var musicMarqueeAnims = {};
+
+  function musicShowIsland(song) {
+    var el = document.getElementById("music-island");
+    var info = document.getElementById("music-island-info");
+    var sub = document.getElementById("music-island-sub");
+    var icon = document.getElementById("music-island-icon");
+    if (el && info) {
+      info.textContent = song.name;
+      if (sub) sub.textContent = (song.artist || []).join(", ");
+      if (icon) icon.textContent = "\u25b6";
+      el.style.opacity = "1";
+      el.style.pointerEvents = "auto";
+      el.style.boxShadow = "0 0 20px rgba(51,255,51,0.3),0 0 6px rgba(51,255,51,0.15)";
+      requestAnimationFrame(function() {
+        musicCheckMarquee(info, "info");
+        if (sub) musicCheckMarquee(sub, "sub");
+      });
+    }
+  }
+
+  function musicCheckMarquee(span, key) {
+    var parent = span.parentElement;
+    if (!parent) return;
+    if (musicMarqueeAnims[key]) { cancelAnimationFrame(musicMarqueeAnims[key]); musicMarqueeAnims[key] = null; }
+    span.style.transform = "translateX(0)";
+    var ow = span.scrollWidth, pw = parent.clientWidth;
+    if (ow <= pw) return;
+    var start = 0, dir = -1, speed = 0.4;
+    function step() {
+      start += dir * speed;
+      if (start < pw - ow) { start = pw - ow; dir = 1; }
+      if (start > 0) { start = 0; dir = -1; }
+      span.style.transform = "translateX(" + start + "px)";
+      musicMarqueeAnims[key] = requestAnimationFrame(step);
+    }
+    musicMarqueeAnims[key] = requestAnimationFrame(step);
+  }
+
+  function musicHideIsland() {
+    var el = document.getElementById("music-island");
+    if (el) {
+      el.style.opacity = "0";
+      el.style.pointerEvents = "none";
+      el.style.boxShadow = "0 0 16px rgba(51,255,51,0.2),0 0 4px rgba(51,255,51,0.1)";
+    }
+    musicStopSpectrum();
+    musicSaveSession();
+    if (musicMarqueeAnims.info) { cancelAnimationFrame(musicMarqueeAnims.info); musicMarqueeAnims.info = null; }
+    if (musicMarqueeAnims.sub) { cancelAnimationFrame(musicMarqueeAnims.sub); musicMarqueeAnims.sub = null; }
+    var info = document.getElementById("music-island-info");
+    var sub = document.getElementById("music-island-sub");
+    if (info) info.style.transform = "";
+    if (sub) sub.style.transform = "";
+  }
+
+  function musicUpdateIslandPlayState(playing) {
+    var icon = document.getElementById("music-island-icon");
+    var el = document.getElementById("music-island");
+    if (icon) icon.textContent = playing ? "\u25b6" : "\u23f8";
+    if (el) {
+      el.style.boxShadow = playing ? "0 0 20px rgba(51,255,51,0.3),0 0 6px rgba(51,255,51,0.15)" : "0 0 10px rgba(51,255,51,0.1),0 0 2px rgba(51,255,51,0.05)";
+      el.style.borderColor = playing ? "var(--green)" : "var(--dim)";
+    }
+  }
+
+  function musicSetupAudio() {
+    if (musicData.ctx || !musicData.audio) return;
+    try {
+      musicData.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      musicData.analyser = musicData.ctx.createAnalyser();
+      musicData.analyser.fftSize = 64;
+      musicData.ctx.createMediaElementSource(musicData.audio).connect(musicData.analyser);
+      musicData.analyser.connect(musicData.ctx.destination);
+    } catch(e) { musicData.analyser = null; }
+  }
+
+  function musicStartSpectrum() {
+    if (musicData.animId) return;
+    var canvas = document.getElementById("music-spectrum");
+    if (!canvas) return;
+    var ctx = canvas.getContext("2d");
+    var w = canvas.width, h = canvas.height, count = 14;
+    var bars = [];
+    for (var i = 0; i < count; i++) bars.push(2 + Math.random() * 4);
+    var colors = ["#33ff33","#2ecc71","#27ae60"];
+
+    function draw() {
+      ctx.clearRect(0, 0, w, h);
+      var bw = Math.max(1, Math.floor(w / count * 0.75));
+      var gap = Math.max(1, Math.floor(w / count * 0.25));
+
+      if (musicData.analyser) {
+        try {
+          var fdata = new Uint8Array(musicData.analyser.frequencyBinCount);
+          musicData.analyser.getByteFrequencyData(fdata);
+          for (var i = 0; i < count; i++) {
+            var idx = Math.floor(i / count * Math.min(fdata.length, 32));
+            var val = (fdata[idx] || 0) / 255;
+            bars[i] += ((val * h) - bars[i]) * 0.3;
+          }
+        } catch(e) { musicData.analyser = null; }
+      } else {
+        for (var i = 0; i < count; i++) {
+          bars[i] += (Math.random() - 0.5) * 3;
+          if (bars[i] < 2) bars[i] = 2;
+          if (bars[i] > h) bars[i] = h;
+        }
+      }
+
+      for (var i = 0; i < count; i++) {
+        var bh = bars[i];
+        ctx.fillStyle = colors[i % colors.length];
+        ctx.globalAlpha = 0.35 + 0.65 * (i / count);
+        ctx.fillRect(i * (bw + gap), h - bh, bw, bh);
+      }
+      ctx.globalAlpha = 1;
+      musicData.animId = requestAnimationFrame(draw);
+    }
+    draw();
+  }
+
+  function musicStopSpectrum() {
+    if (musicData.animId) { cancelAnimationFrame(musicData.animId); musicData.animId = null; }
+    var canvas = document.getElementById("music-spectrum");
+    if (canvas) { var ctx = canvas.getContext("2d"); ctx.clearRect(0, 0, canvas.width, canvas.height); }
+  }
+
+  function musicSearch(keyword, source, callback, retried) {
+    fetch("https://music-api.gdstudio.xyz/api.php?types=search&source=" + (source || "netease") + "&name=" + encodeURIComponent(keyword))
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        var list = Array.isArray(data) ? data : (data && (data.data || data.result || data.songs));
+        if (!list || !list.length) {
+          if (!retried) { setTimeout(function() { musicSearch(keyword, source, callback, true); }, 800); return; }
+          showToast("music: no results");
+          return;
+        }
+        musicData.playlist = list;
+        musicData.currentIndex = -1;
+        musicSaveSession();
+        callback(list);
+      })
+      .catch(function() { showToast("music: search failed"); });
+  }
+
+  function musicGetUrl(id, source, callback) {
+    fetch("https://music-api.gdstudio.xyz/api.php?types=url&source=" + (source || "netease") + "&id=" + id)
+      .then(function(r) { return r.json(); })
+      .then(callback)
+      .catch(function() { showToast("music: failed to get url"); });
+  }
+
+  function musicPlay(index) {
+    ensureMusic();
+    if (!musicData.playlist.length) { showToast("music: playlist empty"); return; }
+    if (index < 0 || index >= musicData.playlist.length) return;
+    var song = musicData.playlist[index];
+    musicData.currentIndex = index;
+    musicSaveSession();
+    musicGetUrl(song.id || song.url_id, song.source, function(data) {
+      if (!data || !data.url) { showToast("music: failed to get url"); return; }
+      if (!musicData.audio) {
+        musicData.audio = document.createElement("audio");
+        musicData.audio.crossOrigin = "anonymous";
+        musicData.audio.volume = musicData.volume;
+        musicData.audio.addEventListener("ended", function() { musicOnEnded(); });
+        musicData.audio.addEventListener("error", function() { showToast("music: playback error"); musicStopSpectrum(); });
+        musicData.audio.addEventListener("play", function() { musicUpdateIslandPlayState(true); });
+        musicData.audio.addEventListener("pause", function() { musicUpdateIslandPlayState(false); });
+        musicData.audio.addEventListener("timeupdate", musicUpdateProgress);
+      }
+      musicData.audio.src = data.url;
+      var playPromise = musicData.audio.play();
+      if (playPromise && playPromise.catch) {
+        playPromise.catch(function(e) {
+          if (e.name === "NotAllowedError") showToast("music: click anywhere to allow playback");
+        });
+      }
+      musicShowIsland(song);
+      musicSetupAudio();
+      musicStartSpectrum();
+      showToast("\u25b6 " + song.name + " - " + (song.artist || []).join(", "));
+    });
+  }
+
+  function musicOnEnded() {
+    if (musicLoopMode === 2) {
+      // single loop
+      if (musicData.audio) { musicData.audio.currentTime = 0; musicData.audio.play(); }
+      return;
+    }
+    if (musicLoopMode === 1 || musicData.currentIndex < musicData.playlist.length - 1) {
+      musicNext();
+    } else {
+      musicStopSpectrum();
+      musicUpdateIslandPlayState(false);
+      showToast("music: playlist ended");
+    }
+  }
+
+  function musicUpdateProgress() {
+    if (!musicData.audio) return;
+    var pct = musicData.audio.duration ? Math.round(musicData.audio.currentTime / musicData.audio.duration * 100) : 0;
+    // silently update — progress is shown in music list / now
+  }
+
+  function musicNext() {
+    ensureMusic();
+    if (musicData.currentIndex < 0) return;
+    var next = (musicData.currentIndex + 1) % musicData.playlist.length;
+    musicPlay(next);
+  }
+
+  function musicPrev() {
+    ensureMusic();
+    if (musicData.currentIndex < 0) return;
+    var prev = (musicData.currentIndex - 1 + musicData.playlist.length) % musicData.playlist.length;
+    musicPlay(prev);
+  }
+
+  function musicToggle() {
+    ensureMusic();
+    if (!musicData.audio) { showToast("music: nothing playing"); return; }
+    if (musicData.audio.paused) {
+      var playPromise = musicData.audio.play();
+      if (playPromise && playPromise.catch) {
+        playPromise.catch(function(e) {
+          if (e.name === "NotAllowedError") showToast("music: click anywhere to allow playback");
+        });
+      }
+      if (musicData.ctx && musicData.ctx.state === "suspended") musicData.ctx.resume();
+      musicStartSpectrum();
+      musicUpdateIslandPlayState(true);
+      showToast("\u25b6 resumed");
+    } else {
+      musicData.audio.pause();
+      musicStopSpectrum();
+      musicUpdateIslandPlayState(false);
+      showToast("\u23f8 paused");
+    }
+  }
+
+  function musicStop() {
+    ensureMusic();
+    if (musicData.audio) { musicData.audio.pause(); musicData.audio.currentTime = 0; }
+    musicHideIsland();
+    musicUpdateIslandPlayState(false);
+    showToast("\u23f9 stopped");
+  }
+
+  function musicSetVolume(vol) {
+    ensureMusic();
+    vol = Math.max(0, Math.min(100, parseInt(vol) || 50));
+    musicData.volume = vol / 100;
+    if (musicData.audio) musicData.audio.volume = musicData.volume;
+    showToast("volume: " + vol + "% " + "\u2588".repeat(Math.round(vol / 10)) + "\u2591".repeat(10 - Math.round(vol / 10)));
+  }
+
+  function musicShuffle() {
+    ensureMusic();
+    if (!musicData.playlist.length) { showToast("music: playlist empty"); return; }
+    var cur = musicData.currentIndex >= 0 ? musicData.playlist[musicData.currentIndex] : null;
+    for (var i = musicData.playlist.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var tmp = musicData.playlist[i]; musicData.playlist[i] = musicData.playlist[j]; musicData.playlist[j] = tmp;
+    }
+    if (cur) musicData.currentIndex = musicData.playlist.indexOf(cur);
+    musicSaveSession();
+    showToast("music: shuffled " + musicData.playlist.length + " tracks");
+  }
+
+  function musicShowNow() {
+    ensureMusic();
+    if (musicData.currentIndex < 0 || !musicData.audio) { showToast("music: nothing playing"); return; }
+    var s = musicData.playlist[musicData.currentIndex];
+    var cur = musicData.audio.currentTime;
+    var dur = musicData.audio.duration || 0;
+    var fmt = function(sec) { var m = Math.floor(sec / 60), s = Math.floor(sec % 60); return m + ":" + String(s).padStart(2, "0"); };
+    var bar = dur > 0 ? "\u2588".repeat(Math.round(cur / dur * 20)) + "\u2591".repeat(20 - Math.round(cur / dur * 20)) : "";
+    var loopLabel = ["off","all","single"][musicLoopMode];
+    var lines = [
+      "\u25b6 " + s.name,
+      "  " + (s.artist || []).join(", "),
+      "  " + fmt(cur) + " " + bar + " " + fmt(dur),
+      "  volume: " + Math.round(musicData.volume * 100) + "%  loop: " + loopLabel + "  playlist: " + (musicData.currentIndex + 1) + "/" + musicData.playlist.length
+    ];
+    showInTodoText("now playing", lines.join("\n"));
+  }
+
+
+
+  // ═══════ CommandDefs ═══════
+  // ─── Command definitions ──────────────────────────
+  var commands = {};
+
+  commands.cat = function(parts) {
+    var slug = parts.slice(1).join(" ");
+    if (!slug) { showToast("Usage: cat <slug>"); return; }
+    if (slug.includes("/")) { showToast("cat: " + slug + ": No such file"); return; }
+    spaNavigate("/blog/" + slug);
+  };
+
+  commands.activity = function(parts) { spaNavigate("/activity"); };
+  commands.archive = function(parts) { spaNavigate("/archive"); };
+  commands.travel = function(parts) { spaNavigate("/travel"); };
+  commands.downloads = function(parts) { spaNavigate("/downloads"); };
+  commands.scripts = function(parts) { spaNavigate("/scripts"); };
+  commands.ls = function(parts) { spaNavigate("/blog"); };
+  commands.whoami = function(parts) { spaNavigate("/about"); };
+  commands.dashboard = function(parts) { spaNavigate("/dashboard"); };
+
+  commands.profile = function(parts) {
+    var sub = (parts[1] || "").toLowerCase();
+    if (sub === "avatar") {
+      var url = parts[2];
+      if (!url) { showToast("Usage: profile avatar <imgUrl>"); return; }
+      var fullUrl = url.startsWith("http") ? url : window.location.origin + url;
+      imageToAscii(fullUrl, function(ascii) {
+        localStorage.setItem("avatar-ascii", ascii);
+        renderProfile();
+        showToast("avatar updated");
+      });
+    } else if (sub === "bio") {
+      var text = parts.slice(2).join(" ");
+      if (!text) { showToast("Usage: profile bio <text>"); return; }
+      if (isAuthed() && gistData) {
+        gistData.bio = text;
+        gistMutate("bio updated", renderProfile);
+      } else {
+        localStorage.setItem("profile-bio", text);
+        renderProfile();
+        showToast("bio updated (local)");
+      }
+    } else {
+      togglePanel("right");
+      showToast("profile " + (document.getElementById("info-right")?.classList.contains("visible") ? "shown" : "hidden"));
+    }
+  };
+
+  commands.weather = function(parts) {
+    var city = parts.slice(1).join(" ");
+    if (!city) {
+      var saved = null;
+      try { saved = JSON.parse(localStorage.getItem("weather-city")); } catch (e) {}
+      showToast(saved && saved.name ? "weather: " + saved.name + " (type 'weather <city>' to change)" : "weather: auto (type 'weather <city>' to set)");
+      return;
+    }
+    geocodeCity(city, function(hit) {
+      if (!hit) { showToast("weather: city not found: " + city); return; }
+      localStorage.setItem("weather-city", JSON.stringify(hit));
+      fetchWeatherAt(hit.lat, hit.lng, hit.name);
+      showToast("weather set to: " + hit.name);
+    });
+  };
+
+  commands.theme = function(parts) {
+    var tname = parts.slice(1).join(" ");
+    if (!tname) {
+      showToast("theme: " + (localStorage.getItem("theme") || "terminal") + " (" + THEMES.join("/") + ")");
+    } else if (THEMES.indexOf(tname) !== -1) {
+      applyTheme(tname);
+      showToast("theme set to " + tname);
+    } else {
+      showToast("theme: unknown theme \"" + tname + "\" (" + THEMES.join("/") + ")");
+    }
+  };
+
+  commands.get = function(parts) {
+    var script = parts.slice(1).join(" ");
+    if (!script) { spaNavigate("/scripts"); return; }
+    spaNavigate("/scripts/" + script);
+  };
+
+  commands.help = function(parts) { showToast("cat | cd | tag | grep | series | theme | login | logout | sync-setup | todo | pomo | clear"); };
+
+  commands.clear = function(parts) {
+    hideSuggestions();
+    if (grepResults) grepResults.classList.remove("show");
+    document.getElementById("pomodoro-display").style.display = "none";
+    input.value = "";
+    input.focus();
+  };
+
+  commands.date = function(parts) {
+    showToast(new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" }));
+  };
+
+  commands.series = function(parts) {
+    var series = parts.slice(1).join(" ");
+    if (!series) { spaNavigate("/series"); return; }
+    spaNavigate("/series/" + series);
+  };
+
+  commands.tag = function(parts) {
+    var tag = parts.slice(1).join(" ");
+    if (!tag) { spaNavigate("/tags"); return; }
+    spaNavigate("/tags/" + tag);
+  };
+
+  commands.cd = function(parts) {
+    var knownPaths = ["/", "/home", "/blog", "/tags", "/todo", "/now", "/dashboard", "/travel", "/activity", "/archive", "/search", "/scripts", "/downloads", "/about"];
+    var knownPrefixes = ["/tags/", "/blog/", "/scripts/"];
+    var target = parts.slice(1).join(" ");
+    var path;
+    if (!target || target === "/" || target === "~" || target === "home") {
+      path = "/";
+    } else if (target === "..") {
+      var current = window.location.pathname.replace(/\/$/, "");
+      path = current.substring(0, current.lastIndexOf("/")) || "/";
+    } else {
+      path = target.startsWith("/") ? target : "/" + target;
+    }
+    path = path.replace(/\/$/, "") || "/";
+    var valid = knownPaths.indexOf(path) !== -1 || knownPrefixes.some(function(p) { return path.startsWith(p); });
+    if (valid) { spaNavigate(path); }
+    else { showToast("cd: " + path + ": No such directory"); }
+  };
+
+  commands.grep = function(parts) {
+    var q = parts.slice(1).join(" ");
+    if (!q) { showToast("Usage: grep <query>"); return; }
+    showGrepResults(q);
+  };
+
+  // ascii <piece> — play any of the 236 ascii.rest pieces in a modal
+  commands.ascii = function(parts) {
+    var name = parts[1];
+    if (!name) { showToast("Usage: ascii <piece> — try: donut | aurora | doom-fire | starfield | tesseract"); return; }
+    openAsciiModal(name);
+  };
+
+  commands.fortune = function(parts) {
+    showToast("fortune: fetching...");
+    fetch("https://v1.hitokoto.cn/?c=i&c=k&c=d")
+      .then(function(r) { return r.json(); })
+      .then(function(j) {
+        var src = [j.from_who, j.from].filter(Boolean).join(" · ");
+        showToast("\u201c" + j.hitokoto + "\u201d" + (src ? " \u2014 " + src : ""));
+        if (!j.hitokoto) throw new Error("empty");
+      })
+      .catch(function() {
+        var qs = JSON.parse(document.getElementById("fortune-data").textContent);
+        var q = qs[Math.floor(Math.random() * qs.length)];
+        showToast('"' + q.text + '"' + (q.author ? " \u2014 " + q.author : ""));
+      });
+  };
+
+  commands.zen = function(parts) { toggleMode("data-zen", "zen mode on", "zen mode off"); };
+  commands.night = function(parts) { toggleMode("data-night", "night mode on", "night mode off"); };
+  commands.focus = function(parts) { toggleMode("data-focus", "focus mode on (hover to reveal)", "focus mode off"); };
+
+  commands.uptime = function(parts) {
+    var start = new Date(document.getElementById("uptime-data").getAttribute("data-start"));
+    var now = new Date();
+    var diff = Math.floor((now.getTime() - start.getTime()) / 1000);
+    var days = Math.floor(diff / 86400);
+    var hours = Math.floor((diff % 86400) / 3600);
+    var mins = Math.floor((diff % 3600) / 60);
+    showToast("uptime: " + days + " days, " + hours + " hours, " + mins + " mins");
+  };
+
+  commands.tip = function(parts) {
+    var tips = [
+        "Use '!!' to re-run the last command: sudo !!",
+        "Press Ctrl+R to search command history",
+        "Use 'cd -' to go back to the previous directory",
+        "'cat file | less' — scroll through long output",
+        "Use 'du -sh *' to see disk usage per item",
+        "Wildcard tip: 'rm -rf *' won't delete hidden files (.xxx)",
+        "Use 'history | grep foo' to find past commands",
+        "Kill a process by name: pkill firefox",
+        "'watch -n 1 command' — run command every second",
+        "Use 'tree' to visualize directory structure",
+        "'df -h' shows disk usage in human-readable format",
+        "'free -h' shows memory usage",
+        "Add '&' at end of command to run in background",
+        "Use 'ncdu' for interactive disk usage analysis",
+        "'Ctrl+Z' suspends a process, 'bg' sends it to background",
+        "'!!:0' gets just the command name of last command",
+        "'ssh-copy-id user@host' copies your SSH key",
+        "Use 'tar -xvf file.tar.gz' to extract tarballs",
+        "'curl ifconfig.me' shows your public IP",
+        "'echo $?' shows exit code of last command (0 = success)",
+        "Use 'which command' to find where a program is installed",
+        "'chmod +x file' makes a file executable",
+        "Use 'file filename' to check what type of file it is",
+        "'head -n 20 file' shows first 20 lines, 'tail -n 20' last 20",
+        "Use 'diff file1 file2' to compare two files",
+        "'sort file | uniq -c' counts unique lines",
+        "Use 'grep -r pattern .' to recursively search all files",
+        "Combine commands with '&&': cmd1 && cmd2 (run if prev succeeds)",
+        "'cmd1 | tee file' shows output AND saves to file",
+        "Use 'alias ll=\"ls -la\"' to create shortcuts",
+        "'Ctrl+W' deletes the word before cursor in terminal",
+        "'Ctrl+U' clears the entire current line",
+        "'Ctrl+A' jumps to start of line, 'Ctrl+E' to end",
+        "Use 'ls -laS' to sort files by size",
+        "'ls -latr' lists files by date (oldest last)",
+        "Use 'find . -name \"*.txt\"' to find all txt files",
+        "'grep -c pattern file' counts matches instead of displaying",
+        "Use 'scp file user@host:/path/' to copy files over SSH",
+        "'rsync -av source/ dest/' syncs directories efficiently",
+        "Use 'journalctl -xe' to check system logs",
+        "'systemctl status service' checks if a service is running",
+        "Use 'htop' for interactive process management",
+        "'lsof -i :8080' shows what's listening on port 8080",
+        "Use 'ping -c 4 host' to send exactly 4 pings",
+        "'nslookup domain.com' or 'dig domain.com' for DNS lookup",
+        "Use 'cal' to display a calendar in terminal",
+        "'date +%Y-%m-%d' outputs date in YYYY-MM-DD format",
+        "Use 'time command' to measure how long a command takes",
+        "'mkpasswd -m sha-512' generates a secure password hash",
+        "Use 'openssl rand -base64 32' to generate a random key",
+        "'Ctrl+L' clears the screen (same as 'clear')",
+        "Use 'last' to see recent login history",
+        "'w' or 'who' shows who's logged in",
+        "Use 'id' to see your user and group IDs",
+        "'uname -a' shows all system info",
+        "Use 'lsblk' to list all block devices",
+        "'blkid' shows UUID of disk partitions",
+        "Use 'mtr host' combines ping + traceroute",
+        "'ss -tuln' shows listening ports",
+        "Use 'ip a' to see network interfaces (replaces ifconfig)",
+      ];
+    showToast(tips[Math.floor(Math.random() * tips.length)]);
+  };
+
+  commands.rand = function(parts) {
+    var slugs = JSON.parse(document.getElementById("completion-data").textContent).slugs;
+    if (slugs.length > 0) spaNavigate("/blog/" + slugs[Math.floor(Math.random() * slugs.length)]);
+  };
+
+  commands.pomodoro = commands.pomo = function(parts) {
+    var min = parseInt(parts[1]) || 25;
+    if (min < 1 || min > 120) { showToast("pomodoro: 1-120 minutes"); return; }
+    var end = Date.now() + min * 60 * 1000;
+    localStorage.setItem("pomodoro-end", String(end));
+    localStorage.setItem("pomodoro-dur", String(min));
+    startPomodoro(end, min);
+    showToast("\ud83c\udf4d pomodoro " + min + " min");
+  };
+
+  commands.matrix = function(parts) {
+    if (window.matrixRain) {
+      window.matrixRain.toggle();
+      showToast(window.matrixRain.isOn() ? "matrix rain on" : "matrix rain off");
+    } else {
+      showToast("matrix canvas not found");
+    }
+  };
+
+  commands.save = function(parts) {
+    var dl = document.querySelector("a[download]");
+    if (dl) { dl.click(); showToast("saved"); return; }
+    var title = document.title || "page";
+    var text = "URL: " + window.location.href + "\n\n" + (document.body.innerText || "").slice(0, 10000);
+    var blob = new Blob([text], { type: "text/plain" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = title.replace(/[^a-zA-Z0-9\u4e00-\u9fff]/g, "_") + ".txt";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showToast("page saved as .txt");
+  };
+
+  // sync-setup [github|gitee] <token> <password>          — auto-create a public gist
+  // sync-setup [github|gitee] <token> <gistId> <password> — reuse an existing gist
+  commands["sync-setup"] = function(parts) {
+    var rest = parts.slice(1);
+    var provider = "github";
+    if (rest[0] === "gitee" || rest[0] === "github") provider = rest.shift();
+    var token = rest[0], gpw = rest[rest.length - 1];
+    var gistId = rest.length >= 3 ? rest[1] : null;
+    if (!token || !gpw || (gistId && gistId === gpw)) { showToast("Usage: sync-setup [github|gitee] <token> [gistId] <password>"); return; }
+    showToast("sync-setup: creating encrypted gist (" + provider + ")...");
+    authSetup(provider, token, gistId, gpw).then(function(ok) {
+      if (ok) { updatePrompt(); renderProfile(); showToast("sync setup done, logged in (gist: " + authStore().id + ")"); }
+      else showToast("sync-setup: failed (check token, needs gists scope)");
+    }).catch(function() { showToast("sync-setup: network error"); });
+  };
+
+  // login（无参数）→ 打开弹窗；带参数 → CLI 登录（备用入口）
+  commands.login = function(parts) {
+    if (parts.length === 1) { openLoginDialog(); return; }
+    if (parts.length < 3) { showToast("Usage: login <gistId> <password> [token]"); return; }
+    var gistId = parts[1], password, token = null;
+    if (parts.length === 3) password = parts[2];
+    else { password = parts.slice(2, -1).join(" "); token = parts[parts.length - 1]; }
+    showToast("login: authenticating...");
+    authLogin(gistId, password, token).then(function(res) {
+      if (res.error) { showToast(res.error); return; }
+      updatePrompt(); renderTodos(); renderProfile(); refreshPageUserLabels();
+      showToast("login: welcome, " + res.user);
+    });
+  };
+
+  commands.logout = function(parts) {
+    authLogout();
+    updatePrompt();
+    refreshPageUserLabels();
+    var el = document.getElementById("info-left");
+    if (el) el.style.display = "none";
+    var body = document.getElementById("todo-body");
+    if (body) body.textContent = "";
+    var head = document.getElementById("todo-head");
+    if (head) head.style.display = "none";
+    renderProfile();
+    showToast("logged out");
+  };
+
+  commands.todo = function(parts) {
+    if (!gistData) { ensureData(); }
+    if (!isAuthed()) { showToast("todo: login first"); return; }
+    if (!gistData.todos) gistData.todos = [];
+    var sub = (parts[1] || "").toLowerCase();
+    var rest = parts.slice(2).join(" ").trim();
+    var rp = parts.slice(2);
+    if (!sub || sub === "list") {
+      var filt = null;
+      for (var fi = 2; fi < parts.length; fi++) {
+        if (parts[fi] === "--tag" && parts[fi + 1]) { if (!filt) filt = {}; filt.tag = parts[fi + 1]; fi++; }
+        else if (parts[fi] === "--priority" && parts[fi + 1]) { if (!filt) filt = {}; filt.priority = parts[fi + 1]; fi++; }
+        else if (parts[fi] === "--overdue") { if (!filt) filt = {}; filt.overdue = true; }
+      }
+      renderTodos(filt);
+    } else if (sub === "add") {
+      if (!rest) { showToast("Usage: todo add [--high|--low] [#tag] [--due YYYY-MM-DD] <text>"); return; }
+      var parsed = parseTodoArgs(rest); if (!parsed.text) { showToast("todo add: text required"); return; }
+      var maxId = gistData.todos.reduce(function(m, t) { return Math.max(m, t.id || 0); }, 0);
+      gistData.todos.push({ id: maxId + 1, text: parsed.text, done: false, createdAt: Date.now(), priority: parsed.priority, tags: parsed.tags, dueDate: parsed.dueDate });
+      todoMutate("todo added: " + parsed.text);
+    } else if (sub === "edit") {
+      var n = parseInt(parts[2]), newText = rp.slice(1).join(" ").trim();
+      if (isNaN(n) || n < 1 || !gistData.todos || n > gistData.todos.length || !newText) { showToast("Usage: todo edit <number> <new text>"); return; }
+      gistData.todos[n - 1].text = newText;
+      todoMutate("edited");
+    } else if (sub === "search") {
+      if (!rest) { showToast("Usage: todo search <query>"); return; }
+      var q = rest.toLowerCase(), results = (gistData.todos || []).filter(function(t) { return t.text.toLowerCase().includes(q); });
+      if (results.length === 0) { showToast("no matches"); return; }
+      var slines = [];
+      for (var si = 0; si < results.length; si++) slines.push(todoLine(gistData.todos.indexOf(results[si]) + 1, results[si]));
+      showInTodoText("search", slines.join("\n"));
+      showToast(results.length + " match" + (results.length > 1 ? "es" : ""));
+    } else if (sub === "stats") {
+      var st = getTodoStats();
+      var maxPrio = Math.max(st.byPrio.high, st.byPrio.medium, st.byPrio.low, 1);
+      var slines2 = [];
+      slines2.push(" total: " + st.total + "  done: " + st.totalDone + "  pending: " + st.pending + "  rate: " + (st.total > 0 ? Math.round(st.totalDone / st.total * 100) : 0) + "%");
+      slines2.push(renderBar("[H]", st.byPrio.high, maxPrio, st.pending));
+      slines2.push(renderBar("[M]", st.byPrio.medium, maxPrio, st.pending));
+      slines2.push(renderBar("[L]", st.byPrio.low, maxPrio, st.pending));
+      var tagKeys = Object.keys(st.byTag);
+      if (tagKeys.length > 0) { var maxTag = Math.max.apply(null, tagKeys.map(function(k) { return st.byTag[k]; })); slines2.push(""); for (var ti = 0; ti < Math.min(tagKeys.length, 5); ti++) slines2.push(renderBar("#" + tagKeys[ti], st.byTag[tagKeys[ti]], maxTag)); }
+      slines2.push(""); slines2.push(" archived: " + st.archived);
+      if (!st.noDue) slines2.push(" overdue: " + st.todos.filter(function(t) { return !t.done && t.dueDate && t.dueDate < new Date().toISOString().slice(0, 10); }).length);
+      showInTodoText("stats", wrapBox(slines2, "stats").join("\n"));
+    } else if (sub === "overdue") {
+      renderTodos({ overdue: true });
+      var ovCount = (gistData.todos || []).filter(function(t) { return !t.done && t.dueDate && t.dueDate < new Date().toISOString().slice(0, 10); }).length;
+      showToast(ovCount + " overdue");
+    } else if (sub === "week") {
+      showInTodoText("week", wrapBox(getTodoWeek(), "week").join("\n"));
+    } else if (sub === "move") {
+      var from = parseInt(parts[2]), to = parseInt(parts[3]);
+      if (isNaN(from) || isNaN(to) || from < 1 || to < 1 || !gistData.todos || from > gistData.todos.length || to > gistData.todos.length) { showToast("Usage: todo move <from> <to>"); return; }
+      var item = gistData.todos.splice(from - 1, 1)[0]; gistData.todos.splice(to - 1, 0, item);
+      todoMutate("moved " + from + " \u2192 " + to);
+    } else if (sub === "archive") {
+      var doneTodos = (gistData.todos || []).filter(function(t) { return t.done; });
+      if (doneTodos.length === 0) { showToast("no done todos to archive"); return; }
+      if (!gistData.archived) gistData.archived = [];
+      doneTodos.forEach(function(t) { t.completedAt = t.completedAt || Date.now(); });
+      gistData.archived = gistData.archived.concat(doneTodos); gistData.todos = gistData.todos.filter(function(t) { return !t.done; });
+      todoMutate("archived " + doneTodos.length + " todos");
+    } else if (sub === "done") {
+      if (rest === "all") { (gistData.todos || []).forEach(function(t) { t.done = true; }); todoMutate("all done"); return; }
+      var n = parseInt(rest);
+      if (isNaN(n) || n < 1 || !gistData.todos || n > gistData.todos.length) { showToast("Usage: todo done <number|all>"); return; }
+      gistData.todos[n - 1].done = true; gistData.todos[n - 1].completedAt = Date.now();
+      todoMutate("done: " + n);
+    } else if (sub === "undo") {
+      var n = parseInt(rest);
+      if (isNaN(n) || n < 1 || !gistData.todos || n > gistData.todos.length) { showToast("Usage: todo undo <number>"); return; }
+      gistData.todos[n - 1].done = false; delete gistData.todos[n - 1].completedAt;
+      todoMutate("undone: " + n);
+    } else if (sub === "rm") {
+      var n = parseInt(rest);
+      if (isNaN(n) || n < 1 || !gistData.todos || n > gistData.todos.length) { showToast("Usage: todo rm <number>"); return; }
+      var removed = gistData.todos.splice(n - 1, 1)[0];
+      todoMutate("removed: " + removed.text);
+    } else if (sub === "clear") {
+      if (!gistData.todos || (gistData.todos.filter(function(t) { return t.done; }).length === 0)) { showToast("no done todos to clear"); return; }
+      var cleared = gistData.todos.filter(function(t) { return t.done; }).length;
+      gistData.todos = gistData.todos.filter(function(t) { return !t.done; });
+      todoMutate("cleared " + cleared + " done");
+    } else if (sub === "calendar") {
+      var calYear = parseInt(parts[2]) || new Date().getFullYear();
+      var calMonth = parts[2] && parts[3] ? parseInt(parts[3]) - 1 : new Date().getMonth();
+      renderTodoCalendar(calYear, calMonth);
+    } else { showToast("todo: add|edit|search|stats|week|move|archive|done|undo|rm|clear|overdue|calendar|list [--tag #|--priority high|--overdue]"); }
+  };
+
+  commands.habit = function(parts) {
+    if (!gistData) { ensureData(); }
+    if (!isAuthed()) { showToast("habit: login first"); return; }
+    if (!gistData.habits || Array.isArray(gistData.habits)) gistData.habits = {};
+    var hsub = (parts[1] || "").toLowerCase(), hrest = parts.slice(2).join(" ").trim();
+    if (!hsub || hsub === "list") {
+      renderHabitList();
+    } else if (hsub === "add") {
+      if (!hrest) { showToast("Usage: habit add <name>"); return; }
+      if (gistData.habits[hrest]) { showToast("habit exists: " + hrest); return; }
+      gistData.habits[hrest] = {};
+      gistMutate("habit added: " + hrest);
+    } else if (hsub === "rm") {
+      if (!hrest || !gistData.habits[hrest]) { showToast("Usage: habit rm <name>"); return; }
+      delete gistData.habits[hrest];
+      gistMutate("removed: " + hrest);
+    } else if (hsub === "calendar") {
+      var hname = parts[2];
+      if (!hname) { showToast("Usage: habit calendar <name>"); return; }
+      if (!gistData.habits[hname]) { showToast("habit not found: " + hname); return; }
+      var hel = document.getElementById("info-left");
+      if (!hel) return;
+      var now = new Date(), year = now.getFullYear();
+      var jan1 = new Date(year, 0, 1), dec31 = new Date(year + 1, 0, 0);
+      var total = Math.floor((dec31 - jan1) / 864e5) + 1;
+      var startDow = (jan1.getDay() + 6) % 7;
+      var weeks = Math.ceil((total + startDow) / 7);
+      var html = '<div style="display:flex;gap:2px;padding-left:28px;font-size:0.6rem;color:var(--dim);margin-bottom:2px;">';
+      var lastCol = -1;
+      for (var m = 0; m < 12; m++) {
+        var first = new Date(year, m, 1);
+        var doy = Math.floor((first - jan1) / 864e5);
+        var col = Math.floor((doy + startDow) / 7);
+        if (col > lastCol) { html += '<span style="width:' + (col - lastCol) * 12 + 'px;">' + ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][m] + '</span>'; lastCol = col; }
+      }
+      html += '</div>';
+      var days = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+      for (var d = 0; d < 7; d++) {
+        html += '<div style="display:flex;gap:2px;align-items:center;">';
+        html += '<span style="width:24px;font-size:0.6rem;color:var(--dim);text-align:right;padding-right:4px;">' + days[d] + '</span>';
+        for (var w = 0; w < weeks; w++) {
+          var dn = w * 7 + d - startDow + 1;
+          if (dn >= 1 && dn <= total) {
+            var dt = new Date(year, 0, dn);
+            var dk = dt.getFullYear() + "-" + String(dt.getMonth() + 1).padStart(2, "0") + "-" + String(dt.getDate()).padStart(2, "0");
+            var done = gistData.habits[hname][dk];
+            html += '<span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:' + (done ? "var(--green)" : "var(--border)") + ';" title="' + dk + '"></span>';
+          } else html += '<span style="display:inline-block;width:10px;height:10px;"></span>';
+        }
+        html += '</div>';
+      }
+      html += '<div style="display:flex;align-items:center;gap:4px;margin-top:4px;font-size:0.65rem;color:var(--dim);">' + hname + ' <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--border);"></span> <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--green);"></span></div>';
+      showInTodo("habit calendar: " + hname, html);
+    } else {
+      if (gistData.habits[hsub]) {
+        var today = new Date().toISOString().slice(0, 10);
+        gistData.habits[hsub][today] = !gistData.habits[hsub][today];
+        gistMutate(gistData.habits[hsub][today] ? "\u2705 " + hsub : "  " + hsub, renderHabitList);
+      } else { showToast("habit: unknown \"" + hsub + "\" (add|list|rm|<name>)"); }
+    }
+  };
+
+  commands.mood = function(parts) {
+    if (!gistData) { ensureData(); }
+    if (!isAuthed()) { showToast("mood: login first"); return; }
+    if (!gistData.moods) gistData.moods = {};
+    var val = parseInt(parts[1]);
+    if (parts[1] === "calendar") { renderMoodCalendar(); }
+    else if (!isNaN(val) && val >= 1 && val <= 5) {
+      var today = new Date().toISOString().slice(0, 10);
+      gistData.moods[today] = val;
+      gistMutate("mood: " + "\ud83d\ude1e\ud83d\ude10\ud83d\ude42\ud83d\ude0a\ud83d\ude04".slice((val - 1) * 2, val * 2));
+    } else {
+      var today = new Date().toISOString().slice(0, 10);
+      var m = gistData.moods[today];
+      if (m) showToast("today: " + "\ud83d\ude1e\ud83d\ude10\ud83d\ude42\ud83d\ude0a\ud83d\ude04".slice((m - 1) * 2, m * 2) + " (" + m + "/5)");
+      else showToast("no mood today. usage: mood <1-5>");
+    }
+  };
+
+  commands.post = function(parts) {
+    if (!gistData) { ensureData(); }
+    if (!isAuthed()) { showToast("post: login first"); return; }
+    if (!gistData.posts) gistData.posts = [];
+    var sub = (parts[1] || "").toLowerCase();
+    var rest = parts.slice(2).join(" ").trim();
+    if (sub === "list" || !sub) {
+      renderPostList();
+    } else if (sub === "rm") {
+      var n = parseInt(rest);
+      if (isNaN(n) || n < 1 || n > gistData.posts.length) { showToast("Usage: post rm <number>"); return; }
+      var idx = gistData.posts.length - n;
+      var removed = gistData.posts.splice(idx, 1)[0];
+      gistMutate("removed post: " + removed.text.slice(0, 30));
+    } else {
+      var text = (sub === "add" ? rest : parts.slice(1).join(" ").trim());
+      if (!text) { showToast("Usage: post <text> or post list"); return; }
+      var maxId = gistData.posts.reduce(function(m, p) { return Math.max(m, p.id || 0); }, 0);
+      gistData.posts.push({ id: maxId + 1, text: text, createdAt: Date.now() });
+      gistMutate("post added");
+    }
+  };
+
+  commands.music = function(parts) {
+    ensureMusic();
+    var sub = (parts[1] || "").toLowerCase();
+    var rest = parts.slice(2).join(" ").trim();
+    if (sub === "search") {
+      if (!rest) { showToast("Usage: music search <keyword>"); return; }
+      musicSearch(rest, "netease", function(data) {
+        var lines = [];
+        for (var i = 0; i < Math.min(data.length, 20); i++) {
+          var s = data[i];
+          lines.push((i + 1) + ". " + s.name + " - " + (s.artist || []).join(", "));
+        }
+        showInTodoText("search results", lines.join("\n"));
+        showToast("found " + data.length + " results — music play <n>");
+      });
+    } else if (sub === "play") {
+      var n = parseInt(rest) || (musicData.currentIndex >= 0 ? musicData.currentIndex + 1 : 1);
+      musicPlay(n - 1);
+    } else if (sub === "next") {
+      musicNext();
+    } else if (sub === "prev") {
+      musicPrev();
+    } else if (sub === "stop") {
+      musicStop();
+    } else if (sub === "pause") {
+      musicToggle();
+    } else if (sub === "list") {
+      if (!musicData.playlist.length) { showToast("music: playlist empty"); return; }
+      var lines = [];
+      for (var i = 0; i < musicData.playlist.length; i++) {
+        var s = musicData.playlist[i];
+        lines.push((i === musicData.currentIndex ? "\u2192 " : "  ") + (i + 1) + ". " + s.name + " - " + (s.artist || []).join(", "));
+      }
+      showInTodoText("playlist", lines.join("\n"));
+      showToast(musicData.playlist.length + " tracks");
+    } else if (sub === "vol" || sub === "volume") {
+      musicSetVolume(parseInt(rest) || 50);
+    } else if (sub === "now") {
+      musicShowNow();
+    } else if (sub === "loop") {
+      musicLoopMode = (musicLoopMode + 1) % 3;
+      localStorage.setItem("music-loop", String(musicLoopMode));
+      showToast("loop: " + ["off","all","single"][musicLoopMode]);
+    } else if (sub === "shuffle") {
+      musicShuffle();
+    } else if (sub === "seek") {
+      var seekSec = parseInt(rest);
+      if (isNaN(seekSec) || seekSec < 0) { showToast("Usage: music seek <seconds>"); return; }
+      if (!musicData.audio || !musicData.audio.duration) { showToast("music: nothing to seek"); return; }
+      musicData.audio.currentTime = Math.min(seekSec, musicData.audio.duration);
+      showToast("seek: " + seekSec + "s");
+    } else if (!sub) {
+      showToast("music: search|play|next|prev|stop|pause|list|vol|now|loop|shuffle|seek — or music <keyword>");
+    } else {
+      musicSearch(sub + " " + rest, "netease", function(data) {
+        if (data.length > 0) musicPlay(0);
+      });
+    }
+  };
+
+  function handleCommand(cmd) {
+    if (grepResults) grepResults.classList.remove("show");
+    var parts = cmd.trim().split(/\s+/);
+    var name = parts[0].toLowerCase();
+    if (!name) return;
+    if (commands[name]) commands[name](parts);
+    else showToast("command not found: " + name + ". Type 'help'");
+  }
+
+  var commands_list = ["activity","archive","cat","cd","clear","dashboard","date","downloads","focus","fortune","ascii","get","sync-setup","grep","habit","help","login","logout","ls","matrix","mood","music","night","pomodoro","pomo","post","rand","save","scripts","series","tag","theme","tip","todo","travel","uptime","weather","whoami","zen"];
+  var suggestions = document.getElementById("cmd-suggestions");
+
+  var tabMatches = [];
+  var tabIndex = -1;
+  var tabPartial = "";
+  var tabIsCmd = false;
+  var histIndex = -1;
+
+  function showSuggestions(items) {
+    tabMatches = items;
+    suggestions.innerHTML = items.map(function(s, i) { return '<span class="sug-item" data-idx="' + i + '">' + s + "</span>"; }).join("  ");
+    suggestions.classList.add("show");
+  }
+  function hideSuggestions() {
+    suggestions.classList.remove("show");
+    tabMatches = []; tabIndex = -1; tabIsCmd = false;
+  }
+  function highlightSug(idx) {
+    var items = suggestions.querySelectorAll(".sug-item");
+    items.forEach(function(el, i) {
+      el.style.color = i === idx ? "var(--green)" : "";
+      el.style.textDecoration = i === idx ? "underline" : "";
+    });
+  }
+
+  var compData = JSON.parse(document.getElementById("completion-data").textContent);
+  var THEMES = JSON.parse(document.getElementById("theme-data").textContent);
+  var argMap = {
+    cat: compData.slugs, tag: compData.tags, series: compData.series,
+    get: compData.scripts, cd: ["blog","tags","travel","activity","archive","dashboard","now","search","scripts","downloads","about","home"],
+    todo: ["add","edit","search","stats","week","move","archive","done","undo","rm","clear","overdue","calendar","list"],
+    habit: ["add","rm","list","calendar"],
+    mood: ["1","2","3","4","5","calendar"],
+    post: ["list","rm"],
+    music: ["search","play","next","prev","stop","pause","list","vol","now","loop","shuffle","seek"],
+    profile: ["avatar", "bio"],
+    theme: THEMES,
+    grep: null,
+    ascii: ["donut","aurora","doom-fire","starfield","black-hole","synthwave","fireworks","tesseract","matrix-rain","cachyos"],
+  };
+
+  // Inline grep
+
+
+  // ═══════ TabCompletion ═══════
+  var grepResults = document.getElementById("grep-results");
+  // Search index lives at /search-index.json (fetched lazily) — keeps it out
+  // of every page's HTML and away from password-protected content.
+  var searchIndex = null;
+  function ensureSearchIndex(cb) {
+    if (searchIndex) { cb(searchIndex); return; }
+    fetch("/search-index.json").then(function(r) { return r.json(); }).then(function(idx) {
+      searchIndex = idx;
+      cb(idx);
+    });
+  }
+
+  function escHtml(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function showGrepResults(query) {
+    ensureSearchIndex(function(searchIndex) {
+    var q = query.toLowerCase();
+    var scored = searchIndex.map(function(p) {
+      var title = p.title.toLowerCase();
+      var desc = p.description.toLowerCase();
+      var tags = p.tags.join(" ").toLowerCase();
+      var content = p.content.toLowerCase();
+      var s = 0;
+      if (title === q) s += 100;
+      if (title.includes(q)) s += 50;
+      if (tags.includes(q)) s += 30;
+      if (desc.includes(q)) s += 20;
+      if (content.includes(q)) s += 10;
+      return { post: p, score: s };
+    }).filter(function(p) { return p.score > 0; }).sort(function(a, b) { return b.score - a.score; });
+
+    if (scored.length === 0) {
+      grepResults.innerHTML = '<div class="gr-stats">0 results for "' + escHtml(query) + '"</div>';
+      grepResults.classList.add("show");
+      return;
+    }
+    sessionStorage.setItem("grep-query", query);
+    var html = '<div class="gr-stats">' + scored.length + ' result' + (scored.length !== 1 ? "s" : "") + ' for "' + escHtml(query) + '"</div>';
+    var maxShow = Math.min(scored.length, 5);
+    for (var i = 0; i < maxShow; i++) {
+      var p = scored[i].post;
+      html += '<a class="gr-item" href="/blog/' + p.slug + '">' +
+        '<div class="gr-title">' + escHtml(p.title) + '</div>' +
+        '<div class="gr-desc">' + p.date + (p.description ? " · " + escHtml(p.description) : "") + '</div>' +
+        '</a>';
+    }
+    if (scored.length > 5) {
+      html += '<div class="gr-stats" style="margin-top:0.3rem;">and <a href="/search?q=' + encodeURIComponent(query) + '" style="color:var(--green);">' + (scored.length - 5) + ' more on /search</a></div>';
+    }
+    grepResults.innerHTML = html;
+    grepResults.classList.add("show");
+    });
+  }
+
+  document.addEventListener("keydown", function(e) {
+    if (e.key === ":" && document.activeElement !== input && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.getAttribute?.("contenteditable") !== "true") {
+      e.preventDefault();
+      input.focus();
+      input.value = ":";
+      input.setSelectionRange(1, 1);
+    }
+  });
+
+  document.addEventListener("click", function(e) {
+    if (grepResults && e.target.closest("#grep-results") === null) {
+      grepResults.classList.remove("show");
+    }
+  });
+
+  // Mobile Enter fix
+  var cmdForm = document.getElementById("cmd-form");
+  if (cmdForm) {
+    cmdForm.addEventListener("submit", function(e) {
+      e.preventDefault();
+      hideSuggestions();
+      if (grepResults) grepResults.classList.remove("show");
+      handleCommand(input.value);
+      input.value = "";
+    });
+  }
+
+  input.addEventListener("keydown", function(e) {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      var val = input.value;
+      var trimmed = val.trim();
+      var parts = trimmed.split(/\s+/);
+      var cmd = parts[0].toLowerCase();
+      var completingCmd = parts.length === 1 && !val.endsWith(" ") || tabIsCmd;
+      var partial = completingCmd ? (tabIsCmd ? tabPartial : trimmed) : (tabMatches.length ? tabPartial : parts[parts.length - 1] || "");
+      var candidates = completingCmd ? commands_list : (argMap[cmd] || []);
+      var matches = candidates.filter(function(c) { return c.startsWith(partial); });
+      if (matches.length === 1) {
+        input.value = completingCmd ? matches[0] + " " : val.replace(/\S+$/, "") + matches[0] + " ";
+        hideSuggestions();
+      } else if (matches.length > 1) {
+        if (tabMatches.length !== matches.length || !tabMatches.every(function(v, i) { return v === matches[i]; })) {
+          tabMatches = matches; tabPartial = partial; tabIndex = -1; tabIsCmd = completingCmd;
+        }
+        tabIndex = (tabIndex + 1) % matches.length;
+        input.value = completingCmd ? tabMatches[tabIndex] + " " : val.replace(/\S+$/, "") + tabMatches[tabIndex];
+        showSuggestions(matches);
+        highlightSug(tabIndex);
+      } else {
+        hideSuggestions();
+      }
+      histIndex = -1;
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      var history = JSON.parse(localStorage.getItem("cmd-history") || "[]");
+      if (history.length === 0) return;
+      if (histIndex === -1) histIndex = history.length;
+      if (histIndex > 0) histIndex--;
+      else return;
+      input.value = history[histIndex];
+      setTimeout(function() { input.setSelectionRange(input.value.length, input.value.length); }, 0);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      var history = JSON.parse(localStorage.getItem("cmd-history") || "[]");
+      if (histIndex === -1) { input.value = ""; return; }
+      histIndex++;
+      if (histIndex >= history.length) { histIndex = -1; input.value = ""; return; }
+      input.value = history[histIndex];
+      setTimeout(function() { input.setSelectionRange(input.value.length, input.value.length); }, 0);
+    } else if (e.key === "Escape") {
+      hideSuggestions();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      hideSuggestions();
+      var cmdVal = input.value.trim();
+      if (cmdVal) {
+        var history = JSON.parse(localStorage.getItem("cmd-history") || "[]");
+        if (!history.length || history[history.length - 1] !== cmdVal) { history.push(cmdVal); if (history.length > 50) history = history.slice(-50); localStorage.setItem("cmd-history", JSON.stringify(history)); }
+      }
+      histIndex = -1;
+      handleCommand(input.value);
+      input.value = "";
+    } else {
+      histIndex = -1;
+      hideSuggestions();
+      if (grepResults) grepResults.classList.remove("show");
+    }
+  });
+
+  document.addEventListener("click", function(e) {
+    hideSuggestions();
+    if (e.target.closest(".terminal-line") && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA") {
+      input.focus();
+    }
+  });
+
+
+
+  // ═══════ InitScripts ═══════
+  // Footer uptime
+  var footerUptime = document.getElementById("footer-uptime");
+  var uptimeStart = new Date(document.getElementById("uptime-data").getAttribute("data-start"));
+  function updateUptime() {
+    var diff = Math.floor((Date.now() - uptimeStart.getTime()) / 1000);
+    var d = Math.floor(diff / 86400);
+    var h = Math.floor((diff % 86400) / 3600);
+    var m = Math.floor((diff % 3600) / 60);
+    footerUptime.textContent = d + "d " + h + "h " + m + "m";
+  }
+  updateUptime();
+  setInterval(updateUptime, 60000);
+
+  // Back to top
+  var topBtn = document.getElementById("back-to-top");
+  if (topBtn) {
+    window.addEventListener("scroll", function() {
+      topBtn.classList.toggle("show", window.scrollY > 300);
+    });
+    topBtn.addEventListener("click", function() {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  }
+
+  // Pomodoro timer
+  function getToday() { return new Date().toISOString().slice(0, 10); }
+
+  function getDailyPomo() {
+    var day = localStorage.getItem("pomo-day");
+    var count = parseInt(localStorage.getItem("pomo-count") || "0");
+    return day === getToday() ? count : 0;
+  }
+
+  function addDailyPomo() {
+    var day = getToday();
+    var count = getDailyPomo() + 1;
+    localStorage.setItem("pomo-day", day);
+    localStorage.setItem("pomo-count", String(count));
+    return count;
+  }
+
+  function startPomodoro(end, min) {
+    clearInterval(window._pomoInterval);
+    var display = document.getElementById("pomodoro-display");
+    if (!display) return;
+    window._pomoInterval = setInterval(function() {
+      var remaining = Math.max(0, Math.floor((end - Date.now()) / 1000));
+      var daily = getDailyPomo();
+      if (remaining <= 0) {
+        var total = addDailyPomo();
+        display.style.display = "block";
+        display.innerHTML = '<div style="display:flex;align-items:center;gap:0.5rem;"><span style="color:var(--yellow);font-size:1rem;">⏰</span><span style="color:var(--fg);font-size:0.85rem;">Time\'s up!</span><span style="color:var(--dim);font-size:0.7rem;">' + min + ' min</span><span style="margin-left:auto;color:var(--dim);font-size:0.7rem;">🍅×' + total + '</span></div>';
+        display.style.borderColor = "var(--yellow)";
+        clearInterval(window._pomoInterval);
+        localStorage.removeItem("pomodoro-end");
+        showToast("⏰ Pomodoro done! 🍅×" + total + " today");
+        // Sync to Gist if logged in
+        if (gistData && isAuthed()) {
+          var today = new Date().toISOString().slice(0, 10);
+          if (!gistData.pomodoros) gistData.pomodoros = {};
+          gistData.pomodoros[today] = total;
+          saveGist(gistData);
+        }
+        return;
+      }
+      var m = Math.floor(remaining / 60);
+      var s = remaining % 60;
+      var pct = 1 - remaining / (min * 60);
+      var barW = Math.round(pct * 100);
+      display.style.display = "block";
+      display.style.borderColor = "var(--border)";
+      display.innerHTML = '<div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap;"><span style="color:var(--green);font-size:1rem;">🍅</span><span style="color:var(--fg-bright);font-size:1rem;">' + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0") + '</span><div style="flex:1;min-width:60px;max-width:120px;height:6px;background:var(--bg);border:1px solid var(--border);border-radius:3px;overflow:hidden;"><div style="height:100%;width:' + barW + '%;background:var(--green);border-radius:2px;"></div></div><span style="color:var(--dim);font-size:0.7rem;">' + min + "min" + (daily > 0 ? '</span><span style="color:var(--dim);font-size:0.7rem;">🍅×' + daily + '</span>' : '</span>') + '</div>';
+    }, 1000);
+  }
+  var savedEnd = localStorage.getItem("pomodoro-end");
+  var savedDur = localStorage.getItem("pomodoro-dur");
+  if (savedEnd && savedDur) {
+    var end = parseInt(savedEnd);
+    var min = parseInt(savedDur);
+    if (end > Date.now()) startPomodoro(end, min);
+    else localStorage.removeItem("pomodoro-end");
+  }
+
+  // Article page setup — TOC, scroll-spy, copy button, password, progress
+  var artObserver = null, artProgEl = null, artProgHandler = null;
+
+  function attachCopyButtons(scope) {
+    (scope || document).querySelectorAll(".article-content pre").forEach(function(pre) {
+      if (pre.dataset.copyBtn) return;
+      pre.dataset.copyBtn = "1";
+      var btn = document.createElement("button");
+      btn.textContent = "copy";
+      btn.style.cssText = "position:absolute;top:4px;right:4px;background:var(--bg);color:var(--green);border:1px solid var(--border);border-radius:4px;padding:2px 8px;font-family:var(--font-mono);font-size:0.75rem;cursor:pointer;opacity:0;transition:opacity 0.15s;";
+      pre.style.position = "relative";
+      pre.appendChild(btn);
+      pre.addEventListener("mouseenter", function() { btn.style.opacity = "1"; });
+      pre.addEventListener("mouseleave", function() { btn.style.opacity = "0"; });
+      btn.addEventListener("click", function() {
+        var cd = pre.querySelector("code");
+        navigator.clipboard.writeText(cd ? cd.textContent : pre.textContent).then(function() { btn.textContent = "done!"; setTimeout(function() { btn.textContent = "copy"; }, 1500); });
+      });
+    });
+  }
+
+  function initArticlePage() {
+    var tocB = document.getElementById("toc-toggle");
+    var tocL = document.getElementById("toc-list");
+    var tocI = document.getElementById("toc-indicator");
+    // Hide left panel on article pages
+    if (tocB || tocL) {
+      var leftPanel = document.getElementById("info-left");
+      var expandLeft = document.getElementById("expand-left");
+      if (leftPanel) leftPanel.classList.remove("visible");
+      if (expandLeft) expandLeft.style.display = "none";
+    }
+    if (tocB && tocL) {
+      tocB.onclick = function() { var e = tocL.style.display !== "none"; tocL.style.display = e ? "none" : "block"; tocI.textContent = e ? "[+]" : "[-]"; };
+    }
+    if (artObserver) { artObserver.disconnect(); artObserver = null; }
+    var tLinks = document.querySelectorAll(".toc a, .toc-mobile a");
+    tLinks.forEach(function(a) { a.onclick = function() { if (tocL && window.innerWidth < 1200) { tocL.style.display = "none"; if (tocI) tocI.textContent = "[+]"; } }; });
+    var hdgs = [];
+    tLinks.forEach(function(a) { var id = a.getAttribute("href").slice(1); var e = document.getElementById(id) || document.querySelector("[id='" + id + "']"); if (e) hdgs.push({ el: e, link: a }); });
+    if (hdgs.length) {
+      artObserver = new IntersectionObserver(function(entries) {
+        var actId = null;
+        var inter = [];
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i].isIntersecting) inter.push(entries[i].target);
+        }
+        if (inter.length) {
+          var topY = Infinity;
+          for (var i = 0; i < inter.length; i++) {
+            var y = inter[i].getBoundingClientRect().top;
+            if (y < topY) { topY = y; actId = inter[i].id; }
+          }
+        } else {
+          var sy = window.scrollY + 80;
+          for (var i = 0; i < hdgs.length; i++) {
+            if (hdgs[i].el.getBoundingClientRect().top + window.scrollY <= sy) actId = hdgs[i].el.id;
+          }
+        }
+        hdgs.forEach(function(h) {
+          h.link.classList.toggle("toc-active", h.el.id === actId);
+        });
+        if (actId) {
+          var a = document.querySelector('.toc a[href="#' + actId + '"]');
+          if (a) a.scrollIntoView({ block: "center", behavior: "smooth" });
+        }
+      }, { rootMargin: "-10% 0px -75% 0px", threshold: 0 });
+      hdgs.forEach(function(h) { artObserver.observe(h.el); });
+      // initial activation
+      setTimeout(function() {
+        var sy = window.scrollY + 80, best = null;
+        for (var i = 0; i < hdgs.length; i++) {
+          if (hdgs[i].el.getBoundingClientRect().top + window.scrollY <= sy) best = hdgs[i];
+        }
+        if (best) {
+          hdgs.forEach(function(h) {
+            h.link.classList.toggle("toc-active", h === best);
+          });
+        }
+      }, 300);
+    }
+    if (artProgEl) { artProgEl.remove(); artProgEl = null; }
+    if (artProgHandler) { window.removeEventListener("scroll", artProgHandler); artProgHandler = null; }
+    if (document.querySelector(".article-content")) {
+      artProgEl = document.createElement("div");
+      artProgEl.id = "read-progress-top";
+      document.body.appendChild(artProgEl);
+      artProgHandler = function() {
+        var h = document.documentElement.scrollHeight - window.innerHeight;
+        if (h <= 0) { artProgEl.style.display = "none"; return; }
+        var p = Math.round((window.scrollY / h) * 100);
+        artProgEl.style.display = p > 0 ? "block" : "none";
+        var filled = Math.round(p / 10);
+        artProgEl.textContent = "\u25ae".repeat(filled) + "\u2591".repeat(10 - filled) + " " + p + "%";
+      };
+      window.addEventListener("scroll", artProgHandler);
+    }
+    (function() {
+      var q = sessionStorage.getItem("grep-query");
+      if (!q) return;
+      sessionStorage.removeItem("grep-query");
+      var c = document.querySelector(".article-content");
+      if (!c) return;
+      var ws = q.toLowerCase().split(/\s+/).filter(Boolean);
+      if (!ws.length) return;
+      (function w(el) {
+        if (el.tagName === "SCRIPT" || el.tagName === "STYLE" || el.tagName === "PRE" || el.tagName === "CODE") return;
+        if (el.nodeType === 3) {
+          var t = el.nodeValue, lw = t.toLowerCase();
+          if (!ws.some(function(w) { return lw.includes(w); })) return;
+          var pts = [], la = 0;
+          ws.forEach(function(w) {
+            var idx = lw.indexOf(w, la);
+            if (idx === -1) return;
+            if (idx > la) pts.push(document.createTextNode(t.slice(la, idx)));
+            var s = document.createElement("span");
+            s.style.cssText = "background:rgba(255,255,51,0.3);color:var(--fg-bright);border-radius:2px;padding:0 2px;";
+            s.textContent = t.slice(idx, idx + w.length);
+            pts.push(s);
+            la = idx + w.length;
+          });
+          if (la < t.length) pts.push(document.createTextNode(t.slice(la)));
+          if (pts.length) { var p = el.parentNode; pts.forEach(function(n) { p.insertBefore(n, el); }); p.removeChild(el); }
+        } else if (el.nodeType === 1 && el.childNodes) {
+          for (var c = el.childNodes.length - 1; c >= 0; c--) w(el.childNodes[c]);
+        }
+      })(c);
+    })();
+    attachCopyButtons();
+    (function() {
+      var pf = document.getElementById("password-form");
+      if (!pf || !pf.getAttribute("data-enc")) return;
+      var payloadAttr = pf.getAttribute("data-enc");
+      var pi = document.getElementById("pwd-input"), pb = document.getElementById("pwd-btn"), pe = document.getElementById("pwd-error");
+      function b64ToBytes(b64) {
+        var bin = atob(b64), bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      }
+      function showArticle(html) {
+        var wrap = document.createElement("div");
+        wrap.className = "article-content" + (pf.getAttribute("data-long") === "1" ? " long-article" : "");
+        wrap.id = "article-content";
+        wrap.innerHTML = html;
+        pf.parentNode.insertBefore(wrap, pf);
+        pf.style.display = "none";
+        attachCopyButtons(wrap);
+      }
+      function unlock() {
+        var data;
+        try { data = JSON.parse(payloadAttr); } catch (e) { pe.style.display = "block"; return; }
+        crypto.subtle.importKey("raw", new TextEncoder().encode(pi.value), "PBKDF2", false, ["deriveKey"])
+          .then(function(k) {
+            return crypto.subtle.deriveKey(
+              { name: "PBKDF2", salt: b64ToBytes(data.s), iterations: data.it, hash: "SHA-256" },
+              k, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+          })
+          .then(function(k) {
+            return crypto.subtle.decrypt({ name: "AES-GCM", iv: b64ToBytes(data.i) }, k, b64ToBytes(data.d));
+          })
+          .then(function(plain) {
+            showArticle(new TextDecoder().decode(plain));
+            sessionStorage.setItem("unlocked-" + window.location.pathname, "1");
+          })
+          .catch(function() { pe.style.display = "block"; });
+      }
+      pb.addEventListener("click", unlock);
+      pi.addEventListener("keydown", function(e) { if (e.key === "Enter") unlock(); });
+      if (sessionStorage.getItem("unlocked-" + window.location.pathname) === "1") pi.focus();
+    })();
+  }
+
+  // Startup — restore session
+  updatePrompt();
+  if (hasGist() && isAuthed()) {
+    loadGist().then(function(data) {
+      if (data) {
+        gistData = data;
+        if (data.pomodoros) {
+          var today = new Date().toISOString().slice(0, 10);
+          if (data.pomodoros[today] && data.pomodoros[today] > getDailyPomo()) {
+            localStorage.setItem("pomo-day", today);
+            localStorage.setItem("pomo-count", String(data.pomodoros[today]));
+          }
+        }
+        // Migrate local bio to remote store
+        if (!data.bio && localStorage.getItem("profile-bio")) {
+          gistData.bio = localStorage.getItem("profile-bio");
+          saveGist(gistData);
+        }
+      }
+      renderProfile();
+      initArticlePage();
+    });
+  } else {
+    renderProfile();
+  }
+
+  initPanelFocusGuard();
+  initArticlePage();
+  refreshPageUserLabels();
+  scrambleTitles();
+  alignSidebars();
+  window.addEventListener("resize", alignSidebars);
+
+  // Music island close
+  document.getElementById("music-island-close").addEventListener("click", function(e) {
+    e.stopPropagation();
+    musicStop();
+  });
+  document.getElementById("music-island").addEventListener("click", function(e) {
+    if (e.target.id === "music-island-close") return;
+    musicToggle();
+  });
+
+  // Theme switcher
+  var themeSelect = document.getElementById("theme-select");
+  applyTheme(localStorage.getItem("theme") || "terminal");
+  themeSelect.addEventListener("change", function() {
+    applyTheme(themeSelect.value);
+  });
+
+  // SPA navigation — keep audio alive
+  function spaNavigate(url) {
+    history.pushState(null, "", url);
+    fetch(url).then(function(r) { return r.text(); }).then(function(html) {
+      var doc = new DOMParser().parseFromString(html, "text/html");
+      var main = doc.querySelector("main");
+      var title = doc.querySelector("title");
+      var pathEl = document.querySelector(".prompt-dir");
+      var winTitle = document.getElementById("win-title");
+      if (winTitle) winTitle.textContent = "brownlu@blog:" + (url === "/" ? "~" : url.replace(/\/$/, "")) + "$";
+      if (main) document.querySelector("main").innerHTML = main.innerHTML;
+      if (title) document.title = title.textContent;
+      // innerHTML 插入不执行脚本——重建并重放新页面 main 中的脚本
+      // （inline 包裹 IIFE 避免全局 const/let 重复声明；module 加时间戳去缓存强制重跑）
+      Array.prototype.slice.call(main.querySelectorAll("script")).forEach(function(old) {
+        var s = document.createElement("script");
+        if (old.src) {
+          s.src = old.src + (old.src.indexOf("?") === -1 ? "?t=" : "&t=") + Date.now();
+          if (old.type === "module") s.type = "module";
+        } else {
+          s.textContent = "(function(){" + old.textContent + "})();";
+        }
+        document.body.appendChild(s);
+      });
+      if (pathEl) pathEl.textContent = "/" + (url === "/" ? "" : url.replace(/^\//, "").replace(/\/$/, ""));
+      document.querySelectorAll(".nav a.active").forEach(function(a) { a.classList.remove("active"); });
+      var active = document.querySelector('.nav a[href="' + url + '"]');
+      if (active) active.classList.add("active");
+      initArticlePage();
+      refreshPageUserLabels();
+      scrambleTitles();
+      if (window.asciiRest) window.asciiRest.mountAll();
+    });
+  }
+
+  document.addEventListener("click", function(e) {
+    var a = e.target.closest("a");
+    if (!a || a.hasAttribute("download") || a.getAttribute("target") === "_blank") return;
+    var href = a.getAttribute("href");
+    if (!href || href.startsWith("http") || href.startsWith("#") || href.startsWith("javascript:")) return;
+    if (a.closest("#cmd-form") || a.closest(".weather-box")) return;
+    e.preventDefault();
+    spaNavigate(href);
+  });
+
+  window.addEventListener("popstate", function() {
+    spaNavigate(window.location.pathname);
+  });
+
+  // Matrix rain
+  (function() {
+    var canvas = document.getElementById("matrix-canvas");
+    if (!canvas) return;
+    var ctx = canvas.getContext("2d");
+    var fontSize = 20;
+    var dpr = window.devicePixelRatio || 1;
+    var drops, columns;
+    var isMobile = window.innerWidth < 768;
+    var intervalTime = isMobile ? 80 : 50;
+
+    var chars = "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜｦﾝ0123456789ABCDEF";
+
+    function resetDrops() {
+      columns = Math.floor(window.innerWidth / fontSize);
+      drops = [];
+      for (var i = 0; i < columns; i++) drops[i] = Math.random() * -window.innerHeight / fontSize;
+    }
+
+    function resize() {
+      canvas.width = window.innerWidth * dpr;
+      canvas.height = window.innerHeight * dpr;
+      canvas.style.width = window.innerWidth + "px";
+      canvas.style.height = window.innerHeight + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      resetDrops();
+    }
+    resize();
+
+    var rt;
+    window.addEventListener("resize", function() { clearTimeout(rt); rt = setTimeout(resize, 200); });
+
+    function draw() {
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+      ctx.font = fontSize + "px monospace";
+
+      for (var i = 0; i < drops.length; i++) {
+        for (var j = 0; j < 15; j++) {
+          var pos = drops[i] - j;
+          var chY = pos * fontSize;
+          if (chY < -fontSize || chY > window.innerHeight + fontSize) continue;
+          var ch = chars[Math.floor(Math.random() * chars.length)];
+          ctx.globalAlpha = j === 0 ? 1 : Math.max(0.04, 1 - j * 0.065);
+          ctx.fillStyle = "#33ff33";
+          ctx.fillText(ch, i * fontSize, chY);
+        }
+        if (drops[i] * fontSize > window.innerHeight && Math.random() > 0.975) drops[i] = 0;
+        drops[i] += 0.6;
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    var interval;
+    function start() {
+      if (interval) return;
+      resetDrops();
+      canvas.style.display = "block";
+      interval = setInterval(draw, intervalTime);
+    }
+
+    function stop() {
+      if (interval) { clearInterval(interval); interval = null; }
+      canvas.style.display = "none";
+    }
+
+    function toggle() {
+      if (interval) { stop(); localStorage.setItem("matrix-rain", "false"); }
+      else { start(); localStorage.setItem("matrix-rain", "true"); }
+    }
+
+    if (localStorage.getItem("matrix-rain") === "true") start();
+    window.matrixRain = { toggle: toggle, start: start, stop: stop, isOn: function() { return !!interval; } };
+  })();
+
+
+  // ─── 图片点击放大 lightbox（事件委托，SPA 安全）───
+  var lbOverlay = null;
+  function ensureLightbox() {
+    if (lbOverlay) return lbOverlay;
+    lbOverlay = document.createElement("div");
+    lbOverlay.className = "img-lightbox";
+    lbOverlay.innerHTML = '<img alt="" />';
+    lbOverlay.addEventListener("click", function() {
+      lbOverlay.classList.remove("show");
+    });
+    document.addEventListener("keydown", function(e) {
+      if (e.key === "Escape" && lbOverlay) lbOverlay.classList.remove("show");
+    });
+    document.body.appendChild(lbOverlay);
+    return lbOverlay;
+  }
+  document.addEventListener("click", function(e) {
+    var img = e.target.closest && e.target.closest(".article-content img, .photo-card img");
+    if (!img) return;
+    var lb = ensureLightbox();
+    lb.querySelector("img").src = img.src;
+    lb.classList.add("show");
+  });
+
+  // ─── 桥接：页面级内联脚本所需的全局 API ───
+  window.spaNavigate = spaNavigate;
+  window.showToast = showToast;
+  window.isAuthed = isAuthed;
+  window.authUser = authUser;
+  window.authStore = authStore;
+  window.authLogin = authLogin;
+  window.authLogout = authLogout;
+  window.authSetup = authSetup;
+  window.updatePrompt = updatePrompt;
+  window.renderProfile = renderProfile;
+  window.renderTodos = renderTodos;
+
+</script>

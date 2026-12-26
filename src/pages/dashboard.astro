@@ -15,7 +15,7 @@ import Layout from "../layouts/Layout.astro";
 
   <div id="dash-content" style="display: none;">
     <div class="ascii-piece" style="margin-bottom:1rem;" aria-hidden="true">
-      <ascii-art piece="digital-clock"></ascii-art>
+      <div data-ascii-piece="digital-clock"></div>
     </div>
     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 1.5rem;">
       <div class="dash-card">
@@ -60,21 +60,18 @@ import Layout from "../layouts/Layout.astro";
 <script>
 function mountDashGauges(doneHabits, totalHabits, pomoCount) {
   if (window.__dashGauges && doneHabits === null) return;
-  Promise.all([
-    import("https://esm.sh/ascii.rest@0.4.0/kit"),
-    import("https://esm.sh/ascii.rest@0.4.0"),
-  ]).then(function(m) {
-    var kit = m[0], mod = m[1];
+  if (!window.asciiRest) return;
+  window.asciiRest.kit().then(function(kit) {
     var pomo = pomoCount != null ? pomoCount : parseInt(localStorage.getItem("pomo-count") || "0");
     var host1 = document.getElementById("dash-gauge-pomo");
     if (host1 && !host1.firstChild) {
-      mod.mount(host1, kit.gauge({ label: "pomos", value: Math.min(100, Math.round(pomo / 8 * 100)), unit: "%" }));
+      window.asciiRest.mountKitPiece(host1, kit.gauge({ label: "pomos", value: Math.min(100, Math.round(pomo / 8 * 100)), unit: "%" }));
     }
     if (doneHabits !== null) {
       var host2 = document.getElementById("dash-gauge-habits");
       if (host2 && !host2.firstChild) {
         var pct = totalHabits ? Math.round(doneHabits / totalHabits * 100) : 0;
-        mod.mount(host2, kit.gauge({ label: "habits", value: pct, unit: "%" }));
+        window.asciiRest.mountKitPiece(host2, kit.gauge({ label: "habits", value: pct, unit: "%" }));
       }
       window.__dashGauges = true;
     }

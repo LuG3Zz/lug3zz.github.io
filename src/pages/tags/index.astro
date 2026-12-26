@@ -68,9 +68,10 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     border-color: var(--border);
   }
 </style>
-<script is:inline src="https://cdn.jsdelivr.net/npm/wordcloud@1.2.2/src/wordcloud2.js"></script>
+<script is:inline src="/lib/wordcloud2.js"></script>
 <script is:inline define:vars={{ cloudData: sorted.map(([t, c], i) => ({ t, c, pct: c / maxCount, rank: i })) }}>
 (function() {
+  if (window.__wcCleanup) { try { window.__wcCleanup(); } catch (e) {} }
   var box = document.getElementById("wordcloud-box");
   var fallback = document.getElementById("wc-fallback");
   if (!box) return;
@@ -170,15 +171,19 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     }, 200);
   }
 
-  // 主题切换时按新主题色重绘
-  new MutationObserver(drawCloud).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-
-  // 窗口尺寸变化重绘
+  // 主题切换时按新主题色重绘（SPA 重跑时先清理旧监听，避免累积）
+  var observer = new MutationObserver(drawCloud);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   var rt;
-  window.addEventListener("resize", function() {
+  var resizeHandler = function() {
     clearTimeout(rt);
     rt = setTimeout(drawCloud, 250);
-  });
+  };
+  window.addEventListener("resize", resizeHandler);
+  window.__wcCleanup = function() {
+    observer.disconnect();
+    window.removeEventListener("resize", resizeHandler);
+  };
 
   drawCloud();
 })();
