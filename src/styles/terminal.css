@@ -143,6 +143,7 @@
 }
 
 html {
+  scroll-behavior: smooth;
   font-size: 16px;
   scrollbar-width: thin;
   scrollbar-color: var(--green) var(--bg);
@@ -717,11 +718,13 @@ html[data-focus="true"] .weather-box { opacity: 0.08; pointer-events: none; tran
     border-color: var(--green);
     background: var(--bg);
   }
-  .toc { display:none;position:fixed;left:1rem;top:50%;transform:translateY(-50%);width:160px;max-height:70vh;overflow-y:auto;z-index:var(--z-sidebar, 100);scrollbar-width:none;-ms-overflow-style:none;mask-image:linear-gradient(to bottom,transparent 0,var(--bg) 1rem,var(--bg) calc(100% - 1rem),transparent 100%);-webkit-mask-image:linear-gradient(to bottom,transparent 0,var(--bg) 1rem,var(--bg) calc(100% - 1rem),transparent 100%); }
+  .toc { display:none;position:fixed;left:max(1rem, calc(50% - 625px));top:50%;transform:translateY(-50%);width:205px;max-height:72vh;overflow-y:auto;z-index:var(--z-sidebar, 100);padding-left:0.8rem;border-left:2px solid var(--border);scrollbar-width:none;-ms-overflow-style:none;mask-image:linear-gradient(to bottom,transparent 0,var(--bg) 1.2rem,var(--bg) calc(100% - 1.2rem),transparent 100%);-webkit-mask-image:linear-gradient(to bottom,transparent 0,var(--bg) 1.2rem,var(--bg) calc(100% - 1.2rem),transparent 100%);transition:border-color 0.3s; }
   .toc::-webkit-scrollbar { display:none; }
+  .toc a { position:relative; }
   .toc a:hover { color:var(--green) !important; }
   .toc-active { color:var(--green) !important; font-weight:bold !important; }
-  @media (min-width:1200px) { .toc { display:block; } }
+  .toc-active::before { content:"▸"; position:absolute; left:-0.98rem; color:var(--green); font-size:0.7rem; text-shadow:0 0 6px rgba(51,255,51,0.5); }
+  @media (min-width:1280px) { .toc { display:block; } }
   .toc-mobile { display:block;margin-bottom:1.25rem;border:1px solid var(--border);border-radius:6px;padding:0.5rem 0.75rem;background:var(--bg); }
   .toc-toggle { background:none;border:none;color:inherit;cursor:pointer;width:100%;text-align:left;font-family:inherit;font-size:inherit;padding:0.25rem 0;display:flex;align-items:center;gap:0.5rem; }
   .toc-toggle:hover .toc-indicator { color:var(--green); }

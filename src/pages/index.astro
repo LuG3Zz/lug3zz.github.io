@@ -87,13 +87,24 @@ const promptUser = "guest";
   </div>
 
   <h2 class="divider-title">neofetch --short</h2>
-  <div style="display:flex;gap:2.5rem;flex-wrap:wrap;align-items:center;font-size:0.8125rem;padding:0 0.5rem;line-height:1.8;">
-    <ascii-art class="ascii-distro" piece="cachyos" style="width:96px;" aria-hidden="true"></ascii-art>
-    <div><span style="color:var(--dim);">posts</span> <span style="color:var(--fg-bright);">{sorted.length}</span></div>
-    <div><span style="color:var(--dim);">tags</span> <span style="color:var(--fg-bright);">{tagCount}</span></div>
-    <div><span style="color:var(--dim);">series</span> <span style="color:var(--fg-bright);">{seriesCount}</span></div>
-    <div><span style="color:var(--dim);">words</span> <span style="color:var(--fg-bright);">{(totalWords / 1000).toFixed(1)}k</span></div>
-    <div><span style="color:var(--dim);">engine</span> <span style="color:var(--green);">astro 5</span></div>
+  <div style="display:flex;gap:2.5rem;flex-wrap:wrap;align-items:flex-start;padding:0 0.5rem;">
+    <ascii-art class="ascii-distro" piece="cachyos" style="width:118px;" aria-hidden="true"></ascii-art>
+    <div class="nf-info" style="font-size:0.8125rem;line-height:2;">
+      <div><span style="color:var(--green);font-weight:bold;">root</span><span style="color:var(--dim);">@</span><span style="color:var(--blue);font-weight:bold;">brownlu-blog</span></div>
+      <div style="border-bottom:1px dashed var(--border);margin:0.1rem 0 0.4rem;width:29rem;"></div>
+      <div style="display:grid;grid-template-columns:auto auto;column-gap:2.5rem;">
+        <div><span class="nf-k">OS</span> <span class="nf-v">brownlu-blog <span style="color:var(--dim);">(astro 5)</span></span></div>
+        <div><span class="nf-k">Words</span> <span class="nf-v">{(totalWords / 1000).toFixed(1)}k</span></div>
+        <div><span class="nf-k">Host</span> <span class="nf-v">lug3zz.github.io</span></div>
+        <div><span class="nf-k">Shell</span> <span class="nf-v">fish 4.6.0</span></div>
+        <div><span class="nf-k">Uptime</span> <span class="nf-v" id="nf-uptime">--</span></div>
+        <div><span class="nf-k">Editor</span> <span class="nf-v">Neovim</span></div>
+        <div><span class="nf-k">Posts</span> <span class="nf-v">{sorted.length}</span></div>
+        <div><span class="nf-k">Theme</span> <span class="nf-v" id="nf-theme">terminal</span></div>
+        <div><span class="nf-k">Tags</span> <span class="nf-v">{tagCount}</span></div>
+        <div><span class="nf-k">Series</span> <span class="nf-v">{seriesCount}</span></div>
+      </div>
+    </div>
   </div>
 
   <div style={sepStyle}></div>
@@ -108,6 +119,23 @@ const promptUser = "guest";
     </div>
   </div>
 </Layout>
+
+<style>
+  .nf-k {
+    color: var(--blue);
+    display: inline-block;
+    min-width: 4.5rem;
+    font-weight: bold;
+  }
+  .nf-k::after {
+    content: ":";
+    color: var(--dim);
+    font-weight: normal;
+  }
+  .nf-v {
+    color: var(--fg);
+  }
+</style>
 
 <script define:vars={{ siteName, tagline, postsCount: sorted.length, firstCommit: "2026-04-28T22:28:26+08:00" }}>
 var user = localStorage.getItem("logged-in") === "true" ? "root" : "guest";
@@ -172,6 +200,12 @@ if (helpSection) {
     helpToggle.textContent = helpSection.open ? "[-]" : "[+]";
   });
 }
+
+// neofetch — uptime & theme 按运行时填充
+var nfUp = document.getElementById("nf-uptime");
+if (nfUp) nfUp.textContent = Math.floor((Date.now() - new Date(firstCommit).getTime()) / 86400000) + "d";
+var nfTheme = document.getElementById("nf-theme");
+if (nfTheme) nfTheme.textContent = localStorage.getItem("theme") || "terminal";
 
 // Fortune — live from 一言 API (local quote stays as fallback)
 fetch("https://v1.hitokoto.cn/?c=i&c=k&c=d")
