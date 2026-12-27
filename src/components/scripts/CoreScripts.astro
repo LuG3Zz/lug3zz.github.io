@@ -176,7 +176,11 @@
   }
   function scrambleTitles() {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    document.querySelectorAll(".divider-title, .sec-head, .ascii-art, .article-title").forEach(scrambleText);
+    document.querySelectorAll(".divider-title, .sec-head, .ascii-art, .article-title").forEach(function(el) {
+      // 含子元素（如缩放按钮）的标题跳过——scramble 的 textContent 赋值会压平子元素
+      if (el.children.length > 0) return;
+      scrambleText(el);
+    });
   }
 
   // ─── Data persistence ─────────────────────────────────────

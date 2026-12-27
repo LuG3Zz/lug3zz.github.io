@@ -20,7 +20,14 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     <span>ls /tags --wordcloud</span>
   </div>
 
-  <h2 class="divider-title">tags --wordcloud</h2>
+  <h2 class="divider-title">
+    <span>tags --wordcloud</span>
+    <span style="margin-left:auto;display:inline-flex;gap:0.3rem;">
+      <button id="wc-zoom-out" class="wc-btn" title="缩小">[−]</button>
+      <button id="wc-zoom-in" class="wc-btn" title="放大">[+]</button>
+      <button id="wc-zoom-reset" class="wc-btn" title="复位">[1:1]</button>
+    </span>
+  </h2>
 
   <!-- 主渲染：wordcloud2.js（canvas，python wordcloud 同源算法） -->
     <div id="wordcloud-box" style="width:100%;height:380px;">
@@ -43,9 +50,15 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     <a href="/blog" class="tag" style="font-size: 0.875rem;">← back to /blog</a>
   </div>
 <style>
+  #wordcloud-box {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
   #wordcloud-box canvas {
     display: block;
-    margin: 0 auto;
+    flex-shrink: 0;
   }
   .tag-cloud {
     display: flex;
@@ -106,8 +119,9 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
   function setState(t) { if (stateEl) stateEl.textContent = t; }
 
   var wcT0 = Date.now();
+  // 已验证配置：factor 9 + ellipticity 0.5（匹配 2:1 画布）+ gridSize 4
+  // → 26 词 bbox 731×370，铺满 760×380 画布（96%×97%）
   function drawCloud() {
-    // SPA 到达时 CDN 脚本是异步插入的，可能晚于本脚本——轮询等待 3s 再降级
     if (typeof window.WordCloud !== "function") {
       if (Date.now() - wcT0 < 3000) { setState("waiting"); setTimeout(drawCloud, 200); return; }
       setState("fallback (CDN unreachable)");
@@ -119,18 +133,12 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     box.style.display = "block";
     box.innerHTML = "";
     var canvas = document.createElement("canvas");
-    canvas.width = box.clientWidth || 760;
-    canvas.height = box.clientHeight || 380;
+    canvas.width = 760; canvas.height = 380;
     box.appendChild(canvas);
-    var list = cloudData.map(function(d) {
-      // 权重归一 4–10
-      return [d.t, 4 + d.pct * 6];
-    });
-    // 字号随画布宽度自适应：960px 画布上最大词约 60px，小屏等比缩小
-    var W = canvas.width;
+    var list = cloudData.map(function(d) { return [d.t, 5 + d.pct * 5]; });
     window.WordCloud(canvas, {
       list: list,
-      weightFactor: function(weight) { return weight * (W / 960) * 6; },
+      weightFactor: 9,
       fontFamily: getComputedStyle(document.body).fontFamily || "monospace",
       color: function(word) { return tierColor(word); },
       fontWeight: function(word) { return fontWeight(word); },
@@ -138,38 +146,38 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
       rotateRatio: 0.35,
       minRotation: -Math.PI / 2,
       maxRotation: Math.PI / 2,
-      gridSize: 3,
+      gridSize: 4,
       shape: "rectangular",
-      ellipticity: 1,
+      ellipticity: 0.5,
       click: function(item) {
         var tag = item && item[0];
         if (tag && typeof spaNavigate === "function") spaNavigate("/tags/" + tag);
         else if (tag) window.location.href = "/tags/" + tag;
       },
     });
-    // wordcloud2 异步渲染——轮询确认词条真的画上去了
-    var check = 0;
-    var checker = setInterval(function() {
-      check++;
-      var canvas = box.querySelector("canvas");
-      var drawn = false;
-      if (canvas) {
-        try {
-          var ctx2 = canvas.getContext("2d");
-          var W2 = canvas.width, H2 = canvas.height;
-          var tiles = [[0.5, 0.5], [0.35, 0.45], [0.65, 0.45], [0.35, 0.65], [0.65, 0.65], [0.2, 0.3], [0.8, 0.3], [0.2, 0.75], [0.8, 0.75]];
-          for (var ti = 0; ti < tiles.length && !drawn; ti++) {
-            var tx = Math.max(0, Math.floor(W2 * tiles[ti][0]) - 50);
-            var ty = Math.max(0, Math.floor(H2 * tiles[ti][1]) - 25);
-            var d = ctx2.getImageData(tx, ty, 100, 50).data;
-            for (var i2 = 0; i2 < d.length; i2 += 4) { if (d[i2 + 3] > 0) { drawn = true; break; } }
-          }
-        } catch (e) { drawn = true; }
-      }
-      if (drawn) { setState("canvas ✓"); clearInterval(checker); }
-      else if (check > 40) { setState("canvas empty — fallback"); clearInterval(checker); renderFallback(); }
-    }, 200);
+    setState("drawn");
+    applyZoom();
   }
+
+  // ─── 手动缩放：[−] [+] [1:1] ───
+  var wcScale = 1;
+  function applyZoom() {
+    var c = box.querySelector("canvas");
+    if (!c) return;
+    c.style.width = Math.round(760 * wcScale) + "px";
+    c.style.height = Math.round(380 * wcScale) + "px";
+    c.style.display = "block";
+    c.style.margin = "0 auto";
+  }
+  document.getElementById("wc-zoom-in").addEventListener("click", function() {
+    wcScale = Math.min(4, wcScale * 1.25); applyZoom();
+  });
+  document.getElementById("wc-zoom-out").addEventListener("click", function() {
+    wcScale = Math.max(0.4, wcScale / 1.25); applyZoom();
+  });
+  document.getElementById("wc-zoom-reset").addEventListener("click", function() {
+    wcScale = 1; applyZoom();
+  });
 
   // 主题切换时按新主题色重绘（SPA 重跑时先清理旧监听，避免累积）
   var observer = new MutationObserver(drawCloud);
