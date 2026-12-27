@@ -56,6 +56,9 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     justify-content: center;
     overflow: hidden;
   }
+  #wordcloud-box {
+    cursor: grab;
+  }
   #wordcloud-box canvas {
     display: block;
     flex-shrink: 0;
@@ -150,6 +153,7 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
       shape: "rectangular",
       ellipticity: 0.5,
       click: function(item) {
+        if (dragMoved) { dragMoved = false; return; } // 拖拽后抑制误点击
         var tag = item && item[0];
         if (tag && typeof spaNavigate === "function") spaNavigate("/tags/" + tag);
         else if (tag) window.location.href = "/tags/" + tag;
@@ -157,6 +161,7 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     });
     setState("drawn");
     applyZoom();
+    applyPan();
   }
 
   // ─── 手动缩放：[−] [+] [1:1] ───
@@ -176,8 +181,53 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     wcScale = Math.max(0.4, wcScale / 1.25); applyZoom();
   });
   document.getElementById("wc-zoom-reset").addEventListener("click", function() {
-    wcScale = 1; applyZoom();
+    wcScale = 1; panX = 0; panY = 0; applyZoom();
   });
+
+  // ─── 拖拽平移（放大后拖动查看不同区域，鼠标 + 触摸）───
+  var panX = 0, panY = 0;
+  function applyPan() {
+    var c = box.querySelector("canvas");
+    if (c) c.style.transform = "translate(" + panX + "px, " + panY + "px)";
+  }
+  var dragState = null; // {sx, sy}
+  var dragMoved = false;
+  function dragStart(e) {
+    var c = box.querySelector("canvas");
+    if (!c) return;
+    dragState = { sx: e.touches ? e.touches[0].clientX : e.clientX, sy: e.touches ? e.touches[0].clientY : e.clientY };
+    dragMoved = false;
+    c.style.cursor = "grabbing";
+  }
+  function dragMove(e) {
+    if (!dragState) return;
+    var cx = e.touches ? e.touches[0].clientX : e.clientX;
+    var cy = e.touches ? e.touches[0].clientY : e.clientY;
+    var dx = cx - dragState.sx, dy = cy - dragState.sy;
+    if (Math.abs(dx) + Math.abs(dy) > 4) dragMoved = true;
+    panX += dx; panY += dy;
+    dragState.sx = cx; dragState.sy = cy;
+    applyPan();
+    if (e.cancelable) e.preventDefault();
+  }
+  function dragEnd() {
+    if (!dragState) return;
+    dragState = null;
+    var c = box.querySelector("canvas");
+    if (c) c.style.cursor = "grab";
+  }
+  box.addEventListener("mousedown", dragStart);
+  box.addEventListener("touchstart", dragStart, { passive: true });
+  document.addEventListener("mousemove", dragMove);
+  document.addEventListener("touchmove", dragMove, { passive: false });
+  document.addEventListener("mouseup", dragEnd);
+  document.addEventListener("touchend", dragEnd);
+  window.__wcDragCleanup = function() {
+    document.removeEventListener("mousemove", dragMove);
+    document.removeEventListener("touchmove", dragMove);
+    document.removeEventListener("mouseup", dragEnd);
+    document.removeEventListener("touchend", dragEnd);
+  };
 
   // 主题切换时按新主题色重绘（SPA 重跑时先清理旧监听，避免累积）
   var observer = new MutationObserver(drawCloud);
@@ -188,9 +238,11 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     rt = setTimeout(drawCloud, 250);
   };
   window.addEventListener("resize", resizeHandler);
+  // SPA 重跑清理链：断开 observer/resize/拖拽监听，避免累积
   window.__wcCleanup = function() {
     observer.disconnect();
     window.removeEventListener("resize", resizeHandler);
+    if (window.__wcDragCleanup) { try { window.__wcDragCleanup(); } catch (e) {} }
   };
 
   drawCloud();
