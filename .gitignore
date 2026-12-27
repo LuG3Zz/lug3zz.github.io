@@ -3,3 +3,6 @@ dist/
 .astro/
 *.log
 .DS_Store.diag.png
+.wc_*.png
+.home_*.png
+.diag.png
