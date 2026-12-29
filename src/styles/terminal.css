@@ -1182,3 +1182,36 @@ pre .line-number {
 #wordcloud-box canvas {
   image-rendering: pixelated;
 }
+
+/* ─── Generic ascii button ───────────────────────────────── */
+.ascii-btn {
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--dim);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  cursor: pointer;
+  padding: 0.1rem 0.35rem;
+  transition: color 0.15s, border-color 0.15s;
+}
+.ascii-btn:hover {
+  color: var(--green);
+  border-color: var(--border);
+}
+
+/* ─── ascii piece hosts: reset global pre chrome ─────────── */
+[data-ascii-piece] pre,
+.ascii-piece pre,
+.ascii-modal-overlay pre {
+  margin: 0;
+  background: none;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  overflow: visible;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}

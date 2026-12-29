@@ -9,6 +9,13 @@ import Layout from "../layouts/Layout.astro";
     <span style="color: var(--fg-bright);">post list</span>
   </div>
 
+  <div style="display:flex;align-items:center;gap:1rem;margin-bottom:0.75rem;">
+    <div class="ascii-piece now-hourglass" data-ascii-piece="hourglass" style="flex-shrink:0;font-size:0.32rem;line-height:1.15;color:var(--dim);" aria-hidden="true"></div>
+    <div style="color:var(--dim);font-size:0.75rem;line-height:1.8;">
+      $ date +%s<br/>time keeps moving — this is what now looks like.
+    </div>
+  </div>
+
   <div id="now-login-msg" style="color: var(--dim); font-size: 0.875rem; margin-bottom: 0.75rem; display: none;">
     login first: <span style="color: var(--green);">login &lt;password&gt;</span>
   </div>

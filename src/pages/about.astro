@@ -1,5 +1,13 @@
 ---
 import Layout from "../layouts/Layout.astro";
+
+const ALL_SCENES = [
+  "alpine-dawn", "aurora-fjord", "deep-reef", "desert-night", "earthrise",
+  "kyoto-dusk", "lantern-lake", "marine-drive", "misty-forest", "night-coast",
+  "ocean-sunset", "storm-plains", "taj-dawn", "tokyo-rain", "varanasi-ghats",
+];
+const INITIAL_SCENES = ["aurora-fjord", "tokyo-rain", "misty-forest", "alpine-dawn", "kyoto-dusk", "earthrise"];
+const LANGS = ["python", "rust", "go", "javascript", "typescript", "lua", "c", "cpp"];
 ---
 
 <Layout title="about">
@@ -9,9 +17,14 @@ import Layout from "../layouts/Layout.astro";
     <span>whoami</span>
   </div>
 
-  <h2 class="divider-title">scenes --gallery</h2>
-  <div style="display:flex;flex-wrap:wrap;gap:1rem;margin-bottom:1.5rem;">
-    {["aurora-fjord", "tokyo-rain", "misty-forest", "alpine-dawn", "kyoto-dusk", "earthrise"].map((name) => (
+  <h2 class="divider-title">
+    <span>scenes --gallery</span>
+    <span style="margin-left:auto;display:inline-flex;gap:0.3rem;">
+      <button id="scenes-shuffle" class="ascii-btn" type="button" title="随机换一批场景">[ 换一批 ]</button>
+    </span>
+  </h2>
+  <div id="scenes-grid" style="display:flex;flex-wrap:wrap;gap:1rem;margin-bottom:1rem;">
+    {INITIAL_SCENES.map((name) => (
       <div class="scene-card" style="width:calc(33.33% - 0.7rem);min-width:200px;">
         <div data-ascii-piece={name}></div>
         <div class="tree-connector" aria-hidden="true" style="display:block;margin-top:0.35rem;font-size:0.7rem;">├─ {name}</div>
@@ -19,8 +32,9 @@ import Layout from "../layouts/Layout.astro";
     ))}
   </div>
   <div style="color:var(--dim);font-size:0.75rem;margin-bottom:1.5rem;">
-    共 35 个场景 · 命令行输入 <span style="color:var(--green);">ascii &lt;piece&gt;</span> 可播放全部 236 个动画
+    共 {ALL_SCENES.length} 个场景 · 命令行输入 <span style="color:var(--green);">ascii &lt;piece&gt;</span> 可播放全部 217 个动画
   </div>
+  <script id="scene-names" type="application/json" set:html={JSON.stringify(ALL_SCENES)}></script>
 
 
   <p style="margin-bottom: 1rem;">
@@ -44,6 +58,16 @@ import Layout from "../layouts/Layout.astro";
     When I'm not typing into a terminal, I'm probably traveling,
     taking photos, or thinking about the next thing to build.
   </p>
+
+  <h2 class="divider-title">stack --languages</h2>
+  <div style="display:flex;flex-wrap:wrap;gap:0.75rem;margin-bottom:1.5rem;">
+    {LANGS.map((lang) => (
+      <div style="border:1px solid var(--border);border-radius:6px;padding:0.4rem 0.5rem;display:flex;flex-direction:column;align-items:center;gap:0.25rem;width:84px;">
+        <div data-ascii-piece={lang} style="width:68px;"></div>
+        <div style="color:var(--dim);font-size:0.65rem;">{lang}</div>
+      </div>
+    ))}
+  </div>
 
   <div id="gh-activity" style="margin-top: 1.5rem; padding: 1rem; border: 1px solid var(--border); border-radius: 6px;">
     <div style="color: var(--yellow); margin-bottom: 0.5rem;">$ curl -s "https://api.github.com/users/LuG3Zz/events?per_page=5"</div>
@@ -105,5 +129,43 @@ import Layout from "../layouts/Layout.astro";
       el.innerHTML = html;
     })
     .catch(function() { el.innerHTML = '<div style="color:var(--yellow);margin-bottom:0.5rem;">$ curl -s "https://api.github.com/users/LuG3Zz/events?per_page=5"</div><div style="color:var(--dim);font-size:0.8125rem;">failed to fetch activity</div>'; });
+})();
+
+// scenes --gallery 换一批：随机抽 6 个场景重建卡片
+(function() {
+  var btn = document.getElementById("scenes-shuffle");
+  var grid = document.getElementById("scenes-grid");
+  var namesEl = document.getElementById("scene-names");
+  if (!btn || !grid || !namesEl) return;
+  var names = [];
+  try { names = JSON.parse(namesEl.textContent); } catch (e) {}
+  function pick(n) {
+    var arr = names.slice();
+    for (var i = arr.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+    }
+    return arr.slice(0, n);
+  }
+  function render(list) {
+    if (window.asciiRest && window.asciiRest.unmountAll) window.asciiRest.unmountAll(grid);
+    grid.replaceChildren();
+    list.forEach(function(name) {
+      var card = document.createElement("div");
+      card.style.cssText = "width:calc(33.33% - 0.7rem);min-width:200px;border:1px solid var(--border);border-radius:6px;padding:0.5rem;background:var(--bg);overflow:hidden;";
+      var host = document.createElement("div");
+      host.dataset.asciiPiece = name;
+      var label = document.createElement("div");
+      label.className = "tree-connector";
+      label.setAttribute("aria-hidden", "true");
+      label.style.cssText = "display:block;margin-top:0.35rem;font-size:0.7rem;";
+      label.textContent = "\u251c\u2500 " + name;
+      card.appendChild(host);
+      card.appendChild(label);
+      grid.appendChild(card);
+    });
+    if (window.asciiRest) window.asciiRest.mountAll(grid);
+  }
+  btn.addEventListener("click", function() { render(pick(6)); });
 })();
 </script>

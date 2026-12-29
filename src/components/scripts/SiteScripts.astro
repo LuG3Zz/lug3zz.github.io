@@ -955,21 +955,13 @@
     }
     ov.querySelector("#ascii-modal-title").textContent = "ascii " + name + " --play";
     var body = ov.querySelector("#ascii-modal-body");
-    body.replaceChildren();
-    var canvas = document.createElement("canvas");
-    canvas.style.width = "min(88vw, 620px)";
-    body.appendChild(canvas);
-    if (window.asciiRest) {
-      window.asciiRest.getPiece(name).then(function(p) {
-        window.asciiRest.mount(canvas, p);
-        setStateAsciiModal(true);
-      }).catch(function(err) {
+    if (window.asciiRest && window.asciiRest.mountInto) {
+      window.asciiRest.mountInto(body, name).catch(function(err) {
         body.innerHTML = '<div style="color:var(--red);font-size:0.75rem;">' + (err && err.message ? err.message : "unknown piece") + '</div>';
       });
     } else {
       body.innerHTML = '<div style="color:var(--dim);font-size:0.75rem;">ascii components not loaded</div>';
     }
-    function setStateAsciiModal(ok) {}
     ov.classList.add("show");
   }
 
@@ -1439,10 +1431,14 @@
     showGrepResults(q);
   };
 
-  // ascii <piece> — play any of the 236 ascii.rest pieces in a modal
+  // ascii <piece> — play any of the 217 bundled ascii.rest pieces in a modal
   commands.ascii = function(parts) {
     var name = parts[1];
-    if (!name) { showToast("Usage: ascii <piece> — try: donut | aurora | doom-fire | starfield | tesseract"); return; }
+    if (!name) {
+      var total = window.asciiRest && window.asciiRest.listPieces ? window.asciiRest.listPieces().length : 217;
+      showToast("Usage: ascii <piece> (" + total + " pieces) — try: donut | aurora-fjord | coffee | spinners");
+      return;
+    }
     openAsciiModal(name);
   };
 
@@ -1929,7 +1925,7 @@
     profile: ["avatar", "bio"],
     theme: THEMES,
     grep: null,
-    ascii: ["donut","aurora","doom-fire","starfield","black-hole","synthwave","fireworks","tesseract","matrix-rain","cachyos"],
+    ascii: null, // 全部 piece 名运行时取自 window.asciiRest.listPieces()
   };
 
   // Inline grep
@@ -2028,7 +2024,10 @@
       var cmd = parts[0].toLowerCase();
       var completingCmd = parts.length === 1 && !val.endsWith(" ") || tabIsCmd;
       var partial = completingCmd ? (tabIsCmd ? tabPartial : trimmed) : (tabMatches.length ? tabPartial : parts[parts.length - 1] || "");
-      var candidates = completingCmd ? commands_list : (argMap[cmd] || []);
+      var candidates = completingCmd ? commands_list
+        : (cmd === "ascii" && window.asciiRest && window.asciiRest.listPieces
+            ? window.asciiRest.listPieces()
+            : (argMap[cmd] || []));
       var matches = candidates.filter(function(c) { return c.startsWith(partial); });
       if (matches.length === 1) {
         input.value = completingCmd ? matches[0] + " " : val.replace(/\S+$/, "") + matches[0] + " ";
@@ -2557,5 +2556,12 @@
   window.updatePrompt = updatePrompt;
   window.renderProfile = renderProfile;
   window.renderTodos = renderTodos;
+  // dashboard/now/todo 页面脚本读取 window.gistData；打包后 gistData 是
+  // 模块作用域变量，这里用 getter/setter 桥接保持实时同步
+  Object.defineProperty(window, "gistData", {
+    get: function() { return gistData; },
+    set: function(v) { gistData = v; },
+    configurable: true,
+  });
 
 </script>

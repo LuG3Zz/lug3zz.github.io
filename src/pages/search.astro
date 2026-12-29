@@ -16,12 +16,31 @@ import Layout from "../layouts/Layout.astro";
 
   <div id="search-stats" style="color: var(--dim); font-size: 0.8125rem; margin-bottom: 1rem;"></div>
 
+  <div id="search-loading" class="ascii-piece" data-ascii-piece="spinners" data-ascii-options='{"label":"loading search index"}' style="font-size:0.45rem;line-height:1.25;color:var(--dim);margin-bottom:0.75rem;" aria-hidden="true"></div>
+
   <div id="search-results"></div>
 
   <div style="margin-top: 1rem;">
     <a href="/blog" class="tag" style="font-size: 0.875rem;">← back to /blog</a>
   </div>
 </Layout>
+
+<style>
+  .search-empty {
+    font-size: 0.42rem;
+    line-height: 1.15;
+    color: var(--dim);
+  }
+  .search-empty::before {
+    content: "$ grep --no-result";
+    display: block;
+    font-size: 0.75rem;
+    line-height: 1.6;
+    color: var(--yellow);
+    margin-bottom: 0.5rem;
+  }
+</style>
+
 
 <script>
 (function() {
@@ -31,6 +50,11 @@ import Layout from "../layouts/Layout.astro";
   let index = [];
   let loaded = fetch("/search-index.json").then(function(r) { return r.json(); }).then(function(data) {
     index = data;
+    var ld = document.getElementById("search-loading");
+    if (ld) ld.style.display = "none";
+  }).catch(function() {
+    var ld = document.getElementById("search-loading");
+    if (ld) ld.textContent = "failed to load search index";
   });
 
   function score(post, query) {
@@ -67,7 +91,17 @@ import Layout from "../layouts/Layout.astro";
     stats.textContent = scored.length + " result" + (scored.length !== 1 ? "s" : "") + " for \"" + q + "\"";
 
     if (scored.length === 0) {
-      results.innerHTML = '<p style="color: var(--dim);">No matches found.</p>';
+      results.innerHTML = '<div id="search-empty" class="search-empty"></div>';
+      var host = document.getElementById("search-empty");
+      if (window.asciiRest && host) {
+        window.asciiRest.mountInto(host, "not-found", {
+          code: "000",
+          title: "no results",
+          message: "the search index has no answer for " + q,
+        });
+      } else if (host) {
+        host.textContent = "No matches found.";
+      }
       return;
     }
 

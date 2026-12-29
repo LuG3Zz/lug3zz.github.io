@@ -39,6 +39,10 @@ import Layout from "../layouts/Layout.astro";
     </div>
 
     <div style="color: var(--yellow); font-size: 0.875rem; margin-bottom: 0.5rem;">this week</div>
+    <div style="display:flex;gap:1.5rem;flex-wrap:wrap;margin-bottom:0.75rem;">
+      <div id="dash-spark-todos" class="ascii-piece" style="font-size:0.55rem;line-height:1.3;"></div>
+      <div id="dash-spark-pomos" class="ascii-piece" style="font-size:0.55rem;line-height:1.3;"></div>
+    </div>
     <div id="dash-week" style="font-size: 0.8125rem; line-height: 1.8;"></div>
   </div>
 
@@ -76,6 +80,19 @@ function mountDashGauges(doneHabits, totalHabits, pomoCount) {
       window.__dashGauges = true;
     }
   }).catch(function() { /* CDN 不可达时保留数字卡片 */ });
+}
+function mountDashSpark(todosArr, pomosArr) {
+  if (!window.asciiRest) return;
+  var h1 = document.getElementById("dash-spark-todos");
+  var h2 = document.getElementById("dash-spark-pomos");
+  if (!h1 || !h2 || h1.dataset.mounted === "1") return;
+  h1.dataset.mounted = "1"; h2.dataset.mounted = "1";
+  window.asciiRest.kit().then(function(kit) {
+    window.asciiRest.mountKitPiece(h1, kit.sparkline(todosArr, { label: "todos" }));
+    window.asciiRest.mountKitPiece(h2, kit.sparkline(pomosArr, { label: "pomos" }));
+    h1.style.color = "var(--cyan)";
+    h2.style.color = "var(--green)";
+  }).catch(function() { h1.dataset.mounted = ""; h2.dataset.mounted = ""; });
 }
 (function() {
   var msg = document.getElementById("dash-login-msg");
@@ -116,6 +133,7 @@ function mountDashGauges(doneHabits, totalHabits, pomoCount) {
       // Week summary
       var dayNames = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
       var lines = [];
+      var weekTodos = [], weekPomos = [];
       var now = new Date();
       for (var wi = 6; wi >= 0; wi--) {
         var d = new Date(now);
@@ -129,8 +147,11 @@ function mountDashGauges(doneHabits, totalHabits, pomoCount) {
         var m = wi === 0 ? "→" : " ";
         var moodCh = wMood ? "😞😐🙂😊😄".slice((wMood - 1) * 2, wMood * 2) : "·";
         lines.push(m + " " + dayNames[d.getDay()] + " " + String(d.getDate()).padStart(2, " ") + "  todo:" + wTodo + " pomo:" + wPomo + " habit:" + wHabit + " mood:" + moodCh);
+        weekTodos.push(wTodo);
+        weekPomos.push(wPomo);
       }
       if (dashWeek) dashWeek.textContent = lines.join("\n");
+      mountDashSpark(weekTodos, weekPomos);
     } else {
       setTimeout(refresh, 500);
     }

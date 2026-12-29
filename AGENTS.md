@@ -17,7 +17,8 @@
   - `Pieces.astro`（~18KB bundle）— ascii.rest 组件中心：静态 piece 直接打包（glitch/marquee/not-found/calendar/digital-clock/bar-chart），场景/彩蛋经 `import("ascii.rest/pieces/<name>")` 代码分块懒加载；暴露 `window.asciiRest`（mount/kit/getPiece/mountInto/mountKitPiece/mountAll）供页面动态挂载；SPA 切页后 mountAll 补挂载。**运行时零 CDN**
   - `LoginDialog.astro` — 终端风格登录弹窗（保留内联）：点 prompt 用户名或 `login` 弹出；已配置时仅输密码，未配置时一次性 setup 表单；CLI `sync-setup`/`login` 备用
 - **wordcloud2.js 本地自托管**：`public/lib/wordcloud2.js`（原 jsDelivr CDN）；tags 页 canvas 词云，频次分层主题配色、点击 SPA 跳转、主题/resize 重绘、观察器泄漏清理、纯列表兜底
-- **ascii.rest 组件（npm 打包，`data-ascii-piece` 宿主 + `window.asciiRest`）**: banner `glitch`、footer `marquee`、404 `not-found`、archive `calendar`、dashboard `digital-clock`、activity `bar-chart`×2（真实篇数 options）、首页 neofetch `arch-linux` logo、about scenes 画廊（6 场景懒加载）；kit widgets（dashboard gauge、activity sparkline）经 `window.asciiRest.kit()` 挂载真实数据；命令行 `ascii <piece>` 弹窗（懒加载分块）。npm 0.4.0 缺 cachyos/night-highway/saturn-rise/volcano-night（网站新 piece 未发版）。像素字体仅 A-Z0-9
+- **ascii.rest 组件（npm 打包，`data-ascii-piece` 宿主 + `window.asciiRest`）**: 静态打包 glitch/marquee/not-found/calendar/digital-clock/bar-chart/arch-linux；**全部 217 个 npm piece 经 `import.meta.glob("../../../node_modules/ascii.rest/dist/pieces/*.js")` 懒加载为独立 chunk**（`listPieces()` 返回全量名，`ascii <piece>` 弹窗 + Tab 补全覆盖全部，文本 piece 挂 `<pre>`、有 palette 的挂 `<canvas>`，`mountInto/unmountAll` 带 cleanup）。页面应用：banner glitch、footer marquee、404 not-found、archive calendar、dashboard digital-clock + 一周 sparkline×2（真实数据）、activity bar-chart×2、首页 neofetch arch-linux logo + fortune 旁 cat、about scenes 画廊（15 场景随机换一批）+ stack--languages 语言 logos、/now 页头 hourglass、/search 加载 spinners + 无结果 not-found、series/tags 空态 not-found；dashboard gauge×2、activity sparkline 经 `window.asciiRest.kit()`。npm 0.4.0 无 cachyos/night-highway/saturn-rise/volcano-night。像素字体仅 A-Z0-9
+- **window.gistData 桥接**：打包后 gistData 为模块作用域变量，SiteScripts 末尾用 Object.defineProperty(window,"gistData") getter/setter 同步，供 dashboard/now/todo 页面脚本读取
 - Data persisted remotely as an **encrypted blob** (server only ever sees ciphertext, zero-trust): a public gist (`data.json`) on **GitHub** (default) or Gitee. Setup: 弹窗一次性表单或 `sync-setup [github|gitee] <token> [gistId] <password>`（自动 `POST /gists` 建 gist；GitHub 用细粒度 PAT 只授 gists 读写）；日常登录任何设备只输密码（gist ID 内置于 `src/data/sync-config.js`，构建时嵌入）；CLI `login <gistId> <password> [token]` 为备用。 Payload v2: `{v,salt,it,data,rkey}` — PBKDF2-derived AES-GCM key, GCM auth tag doubles as password verifier; the write credential (Gitee token) is stored encrypted inside the payload. Remote fetch happens at most once per browser session (sessionStorage flag); localStorage is the snapshot/fallback.
 - SPA navigation: internal link clicks intercepted, `<main>` replaced via fetch — audio/state survives page transitions
 - Tab completion data (slugs/tags/series/scripts) + theme names embedded as JSON at build time
@@ -38,19 +39,19 @@
 | `/blog` | `blog/index.astro` | Post listing (paginated, 5/page) |
 | `/blog/[slug]` | `blog/[slug].astro` | Post detail with TOC sidebar (>1200px), mobile collapsible TOC, scroll-spy, reading progress bar, copy button on code blocks, `.md` download link, cover image banner, **article title + description** |
 | `/blog/page/[page]` | `blog/page/[page].astro` | Paginated blog listing (pages 2+) |
-| `/tags` | `tags/index.astro` | Tag **word cloud** via `wordcloud2.js`（CDN canvas 库，python wordcloud 同源算法；频次分层主题配色 + 旋转 35% + 点击 SPA 跳转 + 主题/resize 重绘 + 纯列表兜底） |
+| `/tags` | `tags/index.astro` | Tag **word cloud** via `wordcloud2.js`（本地自托管 canvas 库 public/lib/wordcloud2.js，python wordcloud 同源算法；频次分层主题配色 + 旋转 35% + 点击 SPA 跳转 + 主题/resize 重绘 + 纯列表兜底） |
 | `/tags/[tag]` | `tags/[tag].astro` | Posts filtered by tag |
 | `/activity` | `activity.astro` | Blog stats in 3-column grid + year heatmap + **tag word cloud + pie** + weekday bars **with distinct colors** + cumulative line chart |
 | `/archive` | `archive.astro` | Posts grouped by year → month (anchored for year links) |
 | `/travel` | `travel.astro` | Leaflet map with markers from `src/data/travel.js` |
 | `/scripts` | `scripts.astro` | Lists files from `public/scripts/` |
 | `/downloads` | `downloads.astro` | Lists files from `public/downloads/` |
-| `/dashboard` | `dashboard.astro` | Personal dashboard with stats overview |
-| `/now` | `now.astro` | Timeline page with **typewriter effect** on posts |
-| `/about` | `about.astro` | About page opening with an ascii.rest **scenes gallery**（6 个全彩动画场景卡片）+ intro + GitHub activity + contact |
+| `/dashboard` | `dashboard.astro` | Personal dashboard: digital-clock, gauge×2, this-week 真实数据 sparkline×2, week text |
+| `/now` | `now.astro` | Timeline page with **typewriter effect** on posts + hourglass header piece |
+| `/about` | `about.astro` | About page opening with an ascii.rest **scenes gallery**（15 场景随机「换一批」）+ stack--languages 语言 logos + intro + GitHub activity + contact |
 | `/series` | `series/index.astro` | Series list from content collection |
 | `/series/[series]` | `series/[series].astro` | Posts filtered by series |
-| `/search` | `search.astro` | Full-text search (build-time index, client-side) |
+| `/search` | `search.astro` | Full-text search (build-time index, client-side); spinners 加载态 + not-found 空态 |
 | `/404` | `404.astro` | Custom 404 page |
 
 ## Content Collections

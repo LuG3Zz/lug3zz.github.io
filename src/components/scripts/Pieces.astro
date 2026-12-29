@@ -1,6 +1,7 @@
 <script>
   // ascii.rest 组件中心：npm 包 + Astro 打包，运行时零 CDN 依赖。
-  // 静态 piece（全站通用）直接打包；场景/彩蛋按需懒加载（代码分块）。
+  // 静态 piece（全站通用）直接打包；其余 210 个 piece 经 import.meta.glob
+  // 全部懒加载（Vite 为每个 piece 生成独立 chunk，按需请求）。
   import { mount } from "ascii.rest";
   import * as glitch from "ascii.rest/pieces/glitch";
   import * as marquee from "ascii.rest/pieces/marquee";
@@ -15,43 +16,38 @@
     notFound, calendar, digitalClock, barChart, archLinux,
   };
 
-  // 懒加载：about 场景画廊 + 命令行 ascii <piece> 彩蛋候选
-  const lazyPieces = {
-    "aurora-fjord": () => import("ascii.rest/pieces/aurora-fjord"),
-    "tokyo-rain": () => import("ascii.rest/pieces/tokyo-rain"),
-    "misty-forest": () => import("ascii.rest/pieces/misty-forest"),
-    "doom-fire": () => import("ascii.rest/pieces/doom-fire"),
-    "starfield": () => import("ascii.rest/pieces/starfield"),
-    "black-hole": () => import("ascii.rest/pieces/black-hole"),
-    "tesseract": () => import("ascii.rest/pieces/tesseract"),
-    "matrix-rain": () => import("ascii.rest/pieces/matrix-rain"),
-    "alpine-dawn": () => import("ascii.rest/pieces/alpine-dawn"),
-    "kyoto-dusk": () => import("ascii.rest/pieces/kyoto-dusk"),
-    "earthrise": () => import("ascii.rest/pieces/earthrise"),
-    "desert-night": () => import("ascii.rest/pieces/desert-night"),
-    "donut": () => import("ascii.rest/pieces/donut"),
-  };
+  // 全量 piece 懒加载映射：217 个 piece → 独立 chunk
+  const pieceModules = import.meta.glob("../../../node_modules/ascii.rest/dist/pieces/*.js");
+  const lazyPieces = {};
+  const allPieceNames = [];
+  for (const path in pieceModules) {
+    const name = path.split("/").pop().replace(/\.js$/, "");
+    if (name === "index") continue;
+    allPieceNames.push(name);
+    if (!staticPieces[camel(name)]) lazyPieces[name] = pieceModules[path];
+  }
+  allPieceNames.sort();
 
   function camel(n) { return n.replace(/-([a-z])/g, function(_, c) { return c.toUpperCase(); }); }
 
   function getPiece(name) {
     var key = camel(name);
     if (staticPieces[key]) return Promise.resolve(staticPieces[key]);
-    if (lazyPieces[name]) {
-      return lazyPieces[name]();
-    }
-    return Promise.reject(new Error("unknown piece: " + name + " (try: donut | aurora-fjord | doom-fire | starfield)"));
+    var loader = lazyPieces[name];
+    if (loader) return loader();
+    return Promise.reject(new Error("unknown piece: " + name + " (try: donut | aurora-fjord | coffee | spinners)"));
   }
 
-  // 挂载宿主：<div data-ascii-piece="name" data-ascii-options='{json}'> → 内部建 canvas
+  // 挂载宿主：<div data-ascii-piece="name" data-ascii-options='{json}'>
   // 文本 piece → <pre>（跟随宿主 CSS 字号/颜色）；彩色 piece（有 palette）→ canvas
   function makeRenderEl(piece) {
     return piece.meta && piece.meta.palette ? document.createElement("canvas") : document.createElement("pre");
   }
   function mountIntoEl(el, piece, opts) {
+    if (el._asciiCleanup) { try { el._asciiCleanup(); } catch (e) {} el._asciiCleanup = null; }
     var renderEl = makeRenderEl(piece);
     el.replaceChildren(renderEl);
-    mount(renderEl, piece, opts || {});
+    el._asciiCleanup = mount(renderEl, piece, opts || {});
     el.classList.add("ascii-mounted");
   }
   function mountHost(el) {
@@ -63,10 +59,18 @@
     getPiece(name).then(function(p) {
       mountIntoEl(el, p, opts);
     }).catch(function(err) {
+      el.dataset.asciiMounted = "";
       console.warn("ascii piece failed:", name, err && err.message);
     });
   }
-
+  function unmountEl(el) {
+    if (el._asciiCleanup) { try { el._asciiCleanup(); } catch (e) {} el._asciiCleanup = null; }
+    el.dataset.asciiMounted = "";
+    el.classList.remove("ascii-mounted");
+  }
+  function unmountAll(root) {
+    (root || document).querySelectorAll("[data-ascii-piece]").forEach(unmountEl);
+  }
   function mountAll(root) {
     (root || document).querySelectorAll("[data-ascii-piece]").forEach(mountHost);
   }
@@ -76,13 +80,16 @@
     mount: mount,
     kit: function() { return import("ascii.rest/kit"); },
     getPiece: getPiece,
+    listPieces: function() { return allPieceNames.slice(); },
     mountInto: function(el, name, opts) {
-      getPiece(name).then(function(p) { mountIntoEl(el, p, opts || {}); });
+      return getPiece(name).then(function(p) { mountIntoEl(el, p, opts || {}); return p; });
     },
     mountKitPiece: function(el, piece) {
       mountIntoEl(el, piece, {});
     },
     mountAll: mountAll,
+    unmount: unmountEl,
+    unmountAll: unmountAll,
   };
 
   mountAll(document);

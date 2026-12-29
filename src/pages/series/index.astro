@@ -26,7 +26,9 @@ const sorted = [...seriesMap.entries()].map(([name, ps]) => ({
 
   <p style="margin-bottom: 1rem; color: var(--dim);">total {sorted.length}</p>
 
-  {sorted.length === 0 && <p style="color: var(--dim);">No series yet.</p>}
+  {sorted.length === 0 && (
+    <div class="ascii-piece" data-ascii-piece="not-found" data-ascii-options='{"code":"000","title":"no series yet","message":"group your posts into series in frontmatter"}' style="font-size:0.45rem;line-height:1.15;color:var(--dim);" aria-hidden="true"></div>
+  )}
 
   <ul class="post-list">
     {sorted.map((s) => (
