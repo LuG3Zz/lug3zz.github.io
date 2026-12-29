@@ -118,8 +118,8 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
   function setState(t) { if (stateEl) stateEl.textContent = t; }
 
   var wcT0 = Date.now();
-  // 已验证配置：factor 9 + ellipticity 0.5（匹配 2:1 画布）+ gridSize 4
-  // → 26 词 bbox 731×370，铺满 760×380 画布（96%×97%）
+  // 已验证配置：factor 6.5 + ellipticity 0.5（匹配 2:1 画布）+ gridSize 4
+  // → 26 词 bbox 698×367，铺满 760×380 画布（92%×97%），最大词 65px
   function drawCloud() {
     if (typeof window.WordCloud !== "function") {
       if (Date.now() - wcT0 < 3000) { setState("waiting"); setTimeout(drawCloud, 200); return; }
@@ -137,7 +137,7 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     var list = cloudData.map(function(d) { return [d.t, 5 + d.pct * 5]; });
     window.WordCloud(canvas, {
       list: list,
-      weightFactor: 9,
+      weightFactor: 6.5,
       fontFamily: getComputedStyle(document.body).fontFamily || "monospace",
       color: function(word) { return tierColor(word); },
       fontWeight: "bold",
