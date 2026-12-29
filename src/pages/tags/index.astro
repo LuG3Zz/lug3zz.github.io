@@ -107,11 +107,7 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     if (pct >= 0.3) return themeVar("--blue");
     return themeVar("--fg");
   }
-  function fontWeight(word) {
-    var rec = null;
-    for (var i = 0; i < cloudData.length; i++) if (cloudData[i].t === word) { rec = cloudData[i]; break; }
-    return rec && rec.rank < 3 ? "bold" : "normal";
-  }
+
 
   function renderFallback() {
     if (fallback) fallback.style.display = "flex";
@@ -133,7 +129,7 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     }
     if (fallback) fallback.style.display = "none";
     setState("drawing");
-    box.style.display = "block";
+    box.style.display = "";
     box.innerHTML = "";
     var canvas = document.createElement("canvas");
     canvas.width = 760; canvas.height = 380;
@@ -144,7 +140,7 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
       weightFactor: 9,
       fontFamily: getComputedStyle(document.body).fontFamily || "monospace",
       color: function(word) { return tierColor(word); },
-      fontWeight: function(word) { return fontWeight(word); },
+      fontWeight: "bold",
       backgroundColor: "transparent",
       rotateRatio: 0.35,
       minRotation: -Math.PI / 2,
@@ -172,7 +168,6 @@ const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
     c.style.width = Math.round(760 * wcScale) + "px";
     c.style.height = Math.round(380 * wcScale) + "px";
     c.style.display = "block";
-    c.style.margin = "0 auto";
   }
   document.getElementById("wc-zoom-in").addEventListener("click", function() {
     wcScale = Math.min(4, wcScale * 1.25); applyZoom();
