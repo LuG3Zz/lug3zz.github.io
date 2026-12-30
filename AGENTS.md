@@ -41,7 +41,7 @@
 | `/blog/page/[page]` | `blog/page/[page].astro` | Paginated blog listing (pages 2+) |
 | `/tags` | `tags/index.astro` | Tag **word cloud** via `wordcloud2.js`（本地自托管 canvas 库 public/lib/wordcloud2.js，python wordcloud 同源算法；频次分层主题配色 + 旋转 35% + 点击 SPA 跳转 + 主题/resize 重绘 + 纯列表兜底） |
 | `/tags/[tag]` | `tags/[tag].astro` | Posts filtered by tag |
-| `/activity` | `activity.astro` | Blog stats in 3-column grid + year heatmap + **tag word cloud + pie** + weekday bars **with distinct colors** + cumulative line chart |
+| `/activity` | `activity.astro` | Blog stats (3-col: general/this year/streak/reading time/top tag) + uptime 52w bar + ascii.rest bar-chart×2 + theme-adaptive year heatmap + tags top-10 ASCII bars（链到 /tags）+ top-tag pie（含图例/tooltip）+ weekday radar + real-data cumulative sparkline（等待 asciiRest 就绪）+ recent 10 |
 | `/archive` | `archive.astro` | Posts grouped by year → month (anchored for year links) |
 | `/travel` | `travel.astro` | Leaflet map with markers from `src/data/travel.js` |
 | `/scripts` | `scripts.astro` | Lists files from `public/scripts/` |

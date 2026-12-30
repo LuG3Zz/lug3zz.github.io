@@ -3,34 +3,37 @@ import { getCollection } from "astro:content";
 import Layout from "../layouts/Layout.astro";
 import { readFileSync } from "fs";
 import { join } from "path";
+import { readingTime } from "../utils/readingTime";
 
 const posts = (await getCollection("blog")).filter(p => !p.data.draft);
 const now = new Date();
 const year = now.getFullYear();
 
-// Stats
-const totalPosts = posts.length;
-const totalChars = posts.reduce((sum, p) => {
-  const raw = readFileSync(join(process.cwd(), "src/content/blog", p.id), "utf-8");
-  return sum + raw.replace(/\s/g, "").length;
-}, 0);
-const totalWords = posts.reduce((sum, p) => {
+// ── per-post metrics（一次读完所有正文，避免重复 IO）──
+let totalChars = 0, totalWords = 0, codeLines = 0, allImages = 0;
+let totalLinks = 0, totalExtLinks = 0, totalReading = 0;
+let longestPost: { slug?: string; len?: number; title?: string } = {};
+for (const p of posts) {
   const raw = readFileSync(join(process.cwd(), "src/content/blog", p.id), "utf-8");
   const body = raw.replace(/---[\s\S]*?---/, "").trim();
-  const en = (body.match(/[a-zA-Z]+/g) || []).length;
-  const cjk = (body.match(/[\u4e00-\u9fff]/g) || []).length;
-  return sum + en + cjk;
-}, 0);
-const codeLines = posts.reduce((sum, p) => {
-  const raw = readFileSync(join(process.cwd(), "src/content/blog", p.id), "utf-8");
+  const chars = raw.replace(/\s/g, "").length;
+  const words = (body.match(/[a-zA-Z]+/g) || []).length + (body.match(/[\u4e00-\u9fff]/g) || []).length;
   const blocks = raw.match(/```[\s\S]*?```/g) || [];
-  return sum + blocks.reduce((s, b) => s + b.split("\n").length - 2, 0);
-}, 0);
-const allImages = posts.reduce((sum, p) => {
-  const raw = readFileSync(join(process.cwd(), "src/content/blog", p.id), "utf-8");
-  const body = raw.replace(/---[\s\S]*?---/, "");
-  return sum + (body.match(/!\[.*?\]\(.*?\)/g) || []).length + ((p.data.image ? 1 : 0));
-}, 0);
+  const cl = blocks.reduce((s, b) => s + b.split("\n").length - 2, 0);
+  const imgs = (body.match(/!\[.*?\]\(.*?\)/g) || []).length + (p.data.image ? 1 : 0);
+  const links = (body.match(/\[.*?\]\(.*?\)/g) || []).length;
+  const extLinks = (body.match(/\[.*?\]\(https?:\/\/.*?\)/g) || []).length;
+  totalChars += chars;
+  totalWords += words;
+  codeLines += cl;
+  allImages += imgs;
+  totalLinks += links;
+  totalExtLinks += extLinks;
+  totalReading += readingTime(raw);
+  if (chars > (longestPost.len || 0)) longestPost = { slug: p.slug, len: chars, title: p.data.title };
+}
+
+const totalPosts = posts.length;
 const dates = posts.map(p => p.data.date).sort((a, b) => a.valueOf() - b.valueOf());
 const earliest = dates.length > 0 ? dates[0] : null;
 const latest = dates.length > 0 ? dates[dates.length - 1] : null;
@@ -38,24 +41,31 @@ const allTags = new Set(posts.flatMap(p => p.data.tags ?? []));
 const daySpan = latest && earliest ? Math.ceil((latest.valueOf() - earliest.valueOf()) / 86400000) + 1 : 0;
 const postsPerMonth = daySpan > 0 ? (totalPosts / (daySpan / 30)).toFixed(1) : "-";
 const avgPostChars = totalPosts > 0 ? Math.round(totalChars / totalPosts) : 0;
-const longestPost = posts.reduce((best, p) => {
-  const raw = readFileSync(join(process.cwd(), "src/content/blog", p.id), "utf-8");
-  const len = raw.replace(/\s/g, "").length;
-  return len > (best.len || 0) ? { slug: p.slug, len, title: p.data.title } : best;
-}, {} as { slug?: string; len?: number; title?: string });
 const seriesCount = new Set(posts.map(p => p.data.series).filter(Boolean)).size;
 const withCover = posts.filter(p => p.data.image).length;
-const totalLinks = posts.reduce((sum, p) => {
-  const raw = readFileSync(join(process.cwd(), "src/content/blog", p.id), "utf-8");
-  const body = raw.replace(/---[\s\S]*?---/, "");
-  return sum + (body.match(/\[.*?\]\(.*?\)/g) || []).length;
-}, 0);
-const totalExtLinks = posts.reduce((sum, p) => {
-  const raw = readFileSync(join(process.cwd(), "src/content/blog", p.id), "utf-8");
-  const body = raw.replace(/---[\s\S]*?---/, "");
-  return sum + (body.match(/\[.*?\]\(https?:\/\/.*?\)/g) || []).length;
-}, 0);
 const withSeries = posts.filter(p => p.data.series).length;
+const thisYearPosts = posts.filter(p => p.data.date.getFullYear() === year).length;
+
+// ── tag distribution（top tag 也要给 stats 用）──
+const tagCounts = new Map<string, number>();
+for (const p of posts) {
+  for (const t of p.data.tags || []) {
+    tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+  }
+}
+const sortedTags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]);
+const maxTagCount = sortedTags.length > 0 ? sortedTags[0][1] : 1;
+const topTag = sortedTags.length > 0 ? sortedTags[0] : null;
+
+// ── longest posting streak（连续有更新的天数）──
+const dateKeys = [...new Set(posts.map(p => p.data.date.toISOString().slice(0, 10)))].sort();
+let longestStreak = 0, streakRun = 0, prevDay = NaN;
+for (const k of dateKeys) {
+  const t = Date.parse(k + "T00:00:00Z");
+  streakRun = t - prevDay === 86400000 ? streakRun + 1 : 1;
+  longestStreak = Math.max(longestStreak, streakRun);
+  prevDay = t;
+}
 
 // big-text headline: total posts rendered as ASCII block digits
 const DIGIT_FONT = {
@@ -82,7 +92,6 @@ const maxYear = Math.max(1, ...yearCounts.map(yc => yc.count));
 
 // Weekday distribution
 const wdNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const wdColors = ["var(--red)", "var(--green)", "var(--green)", "var(--green)", "var(--green)", "var(--yellow)", "var(--cyan)"];
 const wdCounts = [0, 0, 0, 0, 0, 0, 0];
 for (const p of posts) {
   wdCounts[p.data.date.getDay()]++;
@@ -99,20 +108,18 @@ const wdChartOpts = JSON.stringify({
   datasets: [{ name: "posts", values: wdCounts }],
 });
 
-// Cumulative posts over time
+// Cumulative posts over time（fed to kit sparkline）
 const sortedPosts = [...posts].sort((a, b) => a.data.date.valueOf() - b.data.date.valueOf());
 const monthGroups = new Map<string, number>();
 for (const p of sortedPosts) {
   const mk = p.data.date.toISOString().slice(0, 7);
   monthGroups.set(mk, (monthGroups.get(mk) || 0) + 1);
 }
-const monthLabels = [...monthGroups.keys()];
 let cumulative = 0;
-const cumData = monthLabels.map(m => {
+const cumData = [...monthGroups.keys()].map(m => {
   cumulative += monthGroups.get(m) || 0;
   return { month: m, count: cumulative };
 });
-const maxCum = cumData.length > 0 ? cumData[cumData.length - 1].count : 1;
 
 const dayPosts = new Map();
 for (const p of posts) {
@@ -170,72 +177,90 @@ for (const row of grid) {
   while (row.length < maxCols) row.push({ count: 0, posts: [], date: "" });
 }
 
-const heatColors = {
+// 主题自适应热力色阶（color-mix 跟随 --green/--yellow/--red）
+const heatColors: Record<number, string> = {
   0: "var(--bg)",
-  1: "rgba(51,255,51,0.25)",
-  2: "rgba(51,255,51,0.50)",
-  3: "rgba(255,255,51,0.60)",
-  4: "rgba(255,51,51,0.70)",
+  1: "color-mix(in srgb, var(--green) 25%, var(--bg))",
+  2: "color-mix(in srgb, var(--green) 55%, var(--bg))",
+  3: "color-mix(in srgb, var(--yellow) 55%, var(--bg))",
+  4: "color-mix(in srgb, var(--red) 60%, var(--bg))",
 };
 
-// Build heatmap as styled squares
-let html = '<div style="font-size:0.75rem;font-family:var(--font-mono);">';
-html += '<div style="color:var(--green);margin-bottom:0.5rem;">Activity in ' + year + '</div>';
-html += '<div style="display:flex;gap:2px;">';
-html += '<div style="display:flex;flex-direction:column;gap:2px;margin-right:4px;">';
+// Build heatmap body（外层 section-box / sec-head 在模板里）
+let heatHtml = '<div style="display:flex;gap:2px;">';
+heatHtml += '<div style="display:flex;flex-direction:column;gap:2px;margin-right:4px;">';
 for (let ri = 0; ri < grid.length; ri++) {
-  html += '<span style="color:var(--dim);font-size:0.625rem;height:12px;line-height:12px;text-align:right;padding-right:2px;">' + dayNames[ri].slice(0, 2) + "</span>";
+  heatHtml += '<span style="color:var(--dim);font-size:0.625rem;height:12px;line-height:12px;text-align:right;padding-right:2px;">' + dayNames[ri].slice(0, 2) + "</span>";
 }
-html += "</div>";
+heatHtml += "</div>";
 for (let ci = 0; ci < maxCols; ci++) {
   const weekNum = colLabels[ci];
-  html += '<div style="display:flex;flex-direction:column;gap:2px;">';
+  heatHtml += '<div style="display:flex;flex-direction:column;gap:2px;">';
   if (weekNum !== undefined) {
-    html += '<span style="color:var(--dim);font-size:0.5rem;height:12px;line-height:12px;text-align:center;">' + weekNum + "</span>";
+    heatHtml += '<span style="color:var(--dim);font-size:0.5rem;height:12px;line-height:12px;text-align:center;">' + weekNum + "</span>";
   } else {
-    html += '<span style="height:12px;"></span>';
+    heatHtml += '<span style="height:12px;"></span>';
   }
   for (let ri = 0; ri < grid.length; ri++) {
     const cell = grid[ri][ci];
     if (cell && cell.count > 0) {
-      const href = cell.posts.length === 1 ? "/blog/" + cell.posts[0].slug : "#";
-      const title = cell.posts.map((p) => p.data.title).join(" | ");
+      const href = "/blog/" + cell.posts[0].slug;
+      const title = cell.posts.map((p) => p.data.title).join(" | ") + " (" + cell.posts.length + " posts)";
       const level = Math.min(cell.count, 4);
-      html += '<a href="' + href + '" title="' + title + " (" + cell.posts.length + " posts)" + '" style="display:inline-block;width:12px;height:12px;border-radius:2px;background:' + heatColors[level] + ';border:1px solid var(--border);text-decoration:none;"></a>';
+      heatHtml += '<a href="' + href + '" title="' + title.replace(/"/g, "&quot;") + '" aria-label="' + title.replace(/"/g, "&quot;") + '" style="display:inline-block;width:12px;height:12px;border-radius:2px;background:' + heatColors[level] + ';border:1px solid var(--border);text-decoration:none;"></a>';
     } else {
-      html += '<span style="display:inline-block;width:12px;height:12px;border-radius:2px;background:' + heatColors[0] + ';border:1px solid var(--border);"></span>';
+      heatHtml += '<span style="display:inline-block;width:12px;height:12px;border-radius:2px;background:' + heatColors[0] + ';border:1px solid var(--border);"></span>';
     }
   }
-  html += "</div>";
+  heatHtml += "</div>";
 }
-html += "</div>";
+heatHtml += "</div>";
 
-html += '<div style="display:flex;align-items:center;gap:4px;margin-top:0.5rem;">';
-html += '<span style="color:var(--dim);font-size:0.6875rem;">Less</span>';
+heatHtml += '<div style="display:flex;align-items:center;gap:4px;margin-top:0.5rem;flex-wrap:wrap;">';
+heatHtml += '<span style="color:var(--dim);font-size:0.6875rem;">Less</span>';
 for (let i = 0; i <= 4; i++) {
-  html += '<span style="display:inline-block;width:12px;height:12px;border-radius:2px;background:' + heatColors[i] + ';border:1px solid var(--border);"></span>';
+  heatHtml += '<span style="display:inline-block;width:12px;height:12px;border-radius:2px;background:' + heatColors[i] + ';border:1px solid var(--border);"></span>';
 }
-html += '<span style="color:var(--dim);font-size:0.6875rem;">More</span>';
-html += '<span style="margin-left:1rem;color:var(--dim);font-size:0.6875rem;">Total: ' + posts.length + " posts</span></div></div>";
+heatHtml += '<span style="color:var(--dim);font-size:0.6875rem;">More</span>';
+heatHtml += '<span style="margin-left:auto;color:var(--dim);font-size:0.6875rem;">total ' + posts.length + " posts · click a day to read</span></div>";
 
-// Tag distribution — combined bar chart + pie side by side
-const tagCounts = new Map();
-for (const p of posts) {
-  for (const t of p.data.tags || []) {
-    tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
-  }
+// ── tags --top 10：紧凑排行 + ASCII 条形（完整词云在 /tags）──
+const tagPalette = ["var(--green)", "var(--cyan)", "var(--yellow)", "var(--blue)", "var(--red)"];
+const TOP_TAGS = 10;
+let tagHtml = "";
+sortedTags.slice(0, TOP_TAGS).forEach(([tag, count], i) => {
+  const pct = count / maxTagCount;
+  const filled = Math.max(1, Math.round(pct * 12));
+  tagHtml += '<div class="act-tag-row">'
+    + '<a class="act-tag-link" href="/tags/' + encodeURIComponent(tag) + '">#' + tag + '</a>'
+    + '<span class="act-tag-bar" style="color:' + tagPalette[i % tagPalette.length] + ';">'
+    + "█".repeat(filled) + '<span style="color:var(--border);">' + "░".repeat(12 - filled) + "</span></span>"
+    + '<span class="act-tag-count">' + count + "</span></div>";
+});
+if (sortedTags.length > TOP_TAGS) {
+  tagHtml += '<div class="act-tag-more">… +' + (sortedTags.length - TOP_TAGS) + ' more · <a href="/tags">browse full word cloud on /tags →</a></div>';
+} else if (sortedTags.length > 0) {
+  tagHtml += '<div class="act-tag-more"><a href="/tags">browse word cloud on /tags →</a></div>';
+} else {
+  tagHtml = '<div style="color:var(--dim);font-size:0.8rem;">no tags yet</div>';
 }
-const sortedTags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]);
-const maxTagCount = sortedTags.length > 0 ? sortedTags[0][1] : 1;
 
-// Pie chart for tag distribution — SVG with hover segments
-const pieColors = ["#33ff33","#ffff33","#ff3333","#33aaff","#33ffff","#ff33aa","#aa33ff","#ff8833","#666"];
-const totalTagAssignments = sortedTags.reduce((s, [, c]) => s + c, 0);
+// ── charts: top-6 tag pie + weekday radar + cumulative sparkline ──
+const pieColors = [
+  "var(--green)", "var(--cyan)", "var(--blue)", "var(--yellow)", "var(--red)",
+  "color-mix(in srgb, var(--green) 50%, var(--blue))", "var(--dim)",
+];
+const PIE_TOP = 6;
+const pieItems = sortedTags.slice(0, PIE_TOP).map(([tag, count]) => ({ tag, count }));
+const restCount = sortedTags.slice(PIE_TOP).reduce((s, [, c]) => s + c, 0);
+if (restCount > 0) pieItems.push({ tag: "other", count: restCount });
+const totalTagAssignments = pieItems.reduce((s, x) => s + x.count, 0) || 1;
 const pieR = 50, pieCx = 60, pieCy = 60, pieSize = 120;
-let pieSvg = '<svg width="' + pieSize + '" height="' + pieSize + '" viewBox="0 0 ' + pieSize + ' ' + pieSize + '" style="display:block;">';
+let pieSvg = '<div style="display:flex;align-items:center;gap:0.75rem;">';
+pieSvg += '<svg width="' + pieSize + '" height="' + pieSize + '" viewBox="0 0 ' + pieSize + ' ' + pieSize + '" style="display:block;flex-shrink:0;">';
 let curAngle = -90;
-sortedTags.forEach(([tag, count], i) => {
-  const pct = count / totalTagAssignments;
+pieItems.forEach((item, i) => {
+  const pct = item.count / totalTagAssignments;
   const angle = pct * 360;
   const startRad = (curAngle * Math.PI) / 180;
   const endRad = ((curAngle + angle) * Math.PI) / 180;
@@ -245,36 +270,22 @@ sortedTags.forEach(([tag, count], i) => {
   const y2 = pieCy + pieR * Math.sin(endRad);
   const large = angle > 180 ? 1 : 0;
   const path = "M" + pieCx + "," + pieCy + " L" + x1 + "," + y1 + " A" + pieR + "," + pieR + " 0 " + large + ",1 " + x2 + "," + y2 + " Z";
-  pieSvg += '<path d="' + path + '" fill="' + pieColors[i % pieColors.length] + '" stroke="var(--bg)" stroke-width="1" class="pie-seg" data-tag="' + tag + ' (' + count + ')"/>';
+  pieSvg += '<path d="' + path + '" fill="' + pieColors[i % pieColors.length] + '" stroke="var(--bg)" stroke-width="1" class="pie-seg" data-tag="' + item.tag + ' (' + item.count + ')"/>';
   curAngle += angle;
 });
 pieSvg += "</svg>";
-pieSvg += '<div id="pie-tooltip" style="position:absolute;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:0.75rem;color:var(--yellow);display:none;pointer-events:none;white-space:nowrap;z-index:10;"></div>';
-pieSvg += `<script is:inline>(function(){var segs=document.querySelectorAll('.pie-seg');var tip=document.getElementById('pie-tooltip');segs.forEach(function(s){s.addEventListener('mouseenter',function(e){tip.textContent=s.getAttribute('data-tag');tip.style.display='block';});s.addEventListener('mousemove',function(e){tip.style.left=(e.pageX+10)+'px';tip.style.top=(e.pageY-20)+'px';});s.addEventListener('mouseleave',function(){tip.style.display='none';});});})();</script>`;
-
-// Build tagHtml: word cloud above, pie below
-const tagColors = ["var(--green)","var(--yellow)","var(--red)","var(--blue)","var(--cyan)","#ff33aa","#aa33ff","var(--dim)"];
-let tagHtml = '<div style="font-family:var(--font-mono);">';
-// Word cloud
-tagHtml += '<div style="color:var(--green);margin-bottom:0.5rem;font-size:0.75rem;">tags cloud</div>';
-tagHtml += '<div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;line-height:1.4;margin-bottom:1rem;">';
-for (let ti = 0; ti < sortedTags.length; ti++) {
-  const [tag, count] = sortedTags[ti];
-  const pct = count / maxTagCount;
-  const fs = 0.7 + pct * 0.8;
-  const color = tagColors[ti % tagColors.length];
-  const weight = pct > 0.7 ? "bold" : "normal";
-  const opacity = 0.6 + pct * 0.4;
-  tagHtml += '<a href="/tags/' + encodeURIComponent(tag) + '" style="font-size:' + fs.toFixed(2) + 'rem;color:' + color + ';font-weight:' + weight + ';opacity:' + opacity.toFixed(2) + ';text-decoration:none;padding:0.15rem 0.3rem;transition:all 0.15s;" onmouseover="this.style.background=\'rgba(255,255,255,0.08)\'" onmouseout="this.style.background=\'transparent\'">' + tag + '</a>';
-}
-tagHtml += '</div>';
-tagHtml += "</div>";
+pieSvg += '<div class="act-pie-legend">';
+pieItems.forEach((item, i) => {
+  pieSvg += '<div class="act-pie-legend-row"><span style="color:' + pieColors[i % pieColors.length] + ';">■</span> ' + item.tag + ' <span style="color:var(--dim);">' + item.count + "</span></div>";
+});
+pieSvg += "</div></div>";
+pieSvg += '<div id="pie-tooltip" style="position:fixed;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:0.75rem;color:var(--yellow);display:none;pointer-events:none;white-space:nowrap;z-index:10;"></div>';
 
 // Radar chart for weekday activity
 const wdMax = Math.max(...wdCounts, 1);
-const radarSize = 120;
+const radarSize = 140;
 const cx = radarSize / 2, cy = radarSize / 2;
-const radius = 50;
+const radius = 52;
 let radarPoints = "";
 let radarAxes = "";
 let radarLabels = "";
@@ -287,8 +298,8 @@ for (let i = 0; i < 7; i++) {
   const px = cx + radius * val * Math.cos(angle);
   const py = cy + radius * val * Math.sin(angle);
   radarPoints += (i === 0 ? "" : " ") + px + "," + py;
-  const lx = cx + (radius + 15) * Math.cos(angle);
-  const ly = cy + (radius + 15) * Math.sin(angle);
+  const lx = cx + (radius + 14) * Math.cos(angle);
+  const ly = cy + (radius + 12) * Math.sin(angle);
   radarLabels += '<text x="' + lx + '" y="' + ly + '" fill="var(--dim)" font-size="8" text-anchor="middle" dominant-baseline="middle" font-family="var(--font-mono)">' + wdNames[i].slice(0, 3) + '</text>';
 }
 let radarHtml = '<svg width="' + radarSize + '" height="' + radarSize + '" viewBox="0 0 ' + radarSize + ' ' + radarSize + '" style="display:block;">';
@@ -302,44 +313,8 @@ for (let r = 1; r <= 3; r++) {
   radarHtml += '<polygon points="' + pts.join(" ") + '" fill="none" stroke="var(--border)" stroke-width="0.5"/>';
 }
 radarHtml += radarAxes;
-radarHtml += '<polygon points="' + radarPoints + '" fill="rgba(51,255,51,0.2)" stroke="var(--green)" stroke-width="1.5"/>';
+radarHtml += '<polygon points="' + radarPoints + '" fill="color-mix(in srgb, var(--green) 22%, transparent)" stroke="var(--green)" stroke-width="1.5"/>';
 radarHtml += radarLabels + "</svg>";
-
-// Line chart: cumulative posts over months
-const lcW = 300, lcH = 120, lcPad = 30;
-const lcChartW = lcW - lcPad * 2, lcChartH = lcH - lcPad * 2;
-let linePoints = "";
-let lineLabelsBottom = "";
-let lineLabelsSide = "";
-for (let i = 0; i < cumData.length; i++) {
-  const x = lcPad + (i / Math.max(cumData.length - 1, 1)) * lcChartW;
-  const y = lcPad + lcChartH - (cumData[i].count / maxCum) * lcChartH;
-  linePoints += (i === 0 ? "" : " ") + x + "," + y;
-  if (i === 0 || i === cumData.length - 1 || i === Math.floor(cumData.length / 2)) {
-    lineLabelsBottom += '<text x="' + x + '" y="' + (lcH - 5) + '" fill="var(--dim)" font-size="7" text-anchor="middle" font-family="var(--font-mono)">' + cumData[i].month.slice(5) + '</text>';
-  }
-}
-// Y-axis labels
-for (let i = 0; i <= 4; i++) {
-  const val = Math.round((maxCum / 4) * i);
-  const y = lcPad + lcChartH - (val / maxCum) * lcChartH;
-  lineLabelsSide += '<text x="' + (lcPad - 5) + '" y="' + (y + 2) + '" fill="var(--dim)" font-size="7" text-anchor="end" font-family="var(--font-mono)">' + val + '</text>';
-}
-// Grid lines
-let lineGrid = "";
-for (let i = 1; i <= 3; i++) {
-  const y = lcPad + (lcChartH / 4) * i;
-  lineGrid += '<line x1="' + lcPad + '" y1="' + y + '" x2="' + (lcW - lcPad) + '" y2="' + y + '" stroke="var(--border)" stroke-width="0.5" stroke-dasharray="2,2"/>';
-}
-let lineHtml = '<svg width="' + lcW + '" height="' + lcH + '" viewBox="0 0 ' + lcW + ' ' + lcH + '" style="display:block;">';
-lineHtml += '<line x1="' + lcPad + '" y1="' + lcPad + '" x2="' + lcPad + '" y2="' + (lcH - lcPad) + '" stroke="var(--border)" stroke-width="1"/>';
-lineHtml += '<line x1="' + lcPad + '" y1="' + (lcH - lcPad) + '" x2="' + (lcW - lcPad) + '" y2="' + (lcH - lcPad) + '" stroke="var(--border)" stroke-width="1"/>';
-lineHtml += lineGrid;
-lineHtml += lineLabelsSide;
-lineHtml += '<polyline points="' + linePoints + '" fill="none" stroke="var(--green)" stroke-width="1.5"/>';
-// Area fill under the line
-lineHtml += '<polygon points="' + linePoints + ' ' + (lcPad + lcChartW) + ',' + (lcPad + lcChartH) + ' ' + lcPad + ',' + (lcPad + lcChartH) + '" fill="rgba(51,255,51,0.1)"/>';
-lineHtml += lineLabelsBottom + "</svg>";
 ---
 
 <Layout title="activity">
@@ -351,7 +326,10 @@ lineHtml += lineLabelsBottom + "</svg>";
 
   <div style="margin-bottom:1.5rem;display:flex;align-items:flex-end;gap:1rem;flex-wrap:wrap;">
     <pre style="margin:0;background:none;border:none;padding:0;color:var(--green);font-size:0.55rem;line-height:1.15;text-shadow:0 0 8px rgba(51,255,51,0.3);white-space:pre;" set:html={bigPosts}></pre>
-    <div style="color:var(--dim);font-size:0.75rem;padding-bottom:0.4rem;">posts published</div>
+    <div style="color:var(--dim);font-size:0.75rem;padding-bottom:0.4rem;">
+      posts published<br/>
+      <span style="font-size:0.7rem;">since {earliest ? earliest.toISOString().slice(0, 10) : "-"} · ~{totalReading} min read</span>
+    </div>
   </div>
 
   <!-- ─── Stats Overview ──────────────── -->
@@ -360,86 +338,90 @@ lineHtml += lineLabelsBottom + "</svg>";
     <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:0.75rem 1.5rem;font-size:0.8125rem;">
       <div>
         <div style="color:var(--dim);margin-bottom:0.35rem;border-bottom:1px dashed var(--border);padding-bottom:0.2rem;">general</div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">posts</span> <span style="color:var(--fg-bright);">{totalPosts}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">tags</span> <span style="color:var(--fg-bright);">{allTags.size}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">series</span> <span style="color:var(--fg-bright);">{seriesCount}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">time span</span> <span style="color:var(--fg-bright);">{earliest ? earliest.toISOString().slice(0, 10) : "-"} ~ {latest ? latest.toISOString().slice(0, 10) : "-"}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">posts/mo</span> <span style="color:var(--fg-bright);">{postsPerMonth}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">posts</span><span class="act-stat-v">{totalPosts}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">this year</span><span class="act-stat-v">{thisYearPosts}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">tags</span><span class="act-stat-v">{allTags.size}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">series</span><span class="act-stat-v">{seriesCount}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">time span</span><span class="act-stat-v" style="white-space:nowrap;font-size:0.7rem;">{earliest ? earliest.toISOString().slice(0, 10) : "-"} → {latest ? latest.toISOString().slice(0, 10) : "-"}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">posts/mo</span><span class="act-stat-v">{postsPerMonth}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">streak</span><span class="act-stat-v">{longestStreak} day{longestStreak !== 1 ? "s" : ""}</span></div>
       </div>
       <div>
         <div style="color:var(--dim);margin-bottom:0.35rem;border-bottom:1px dashed var(--border);padding-bottom:0.2rem;">content</div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">chars</span> <span style="color:var(--fg-bright);">{totalChars.toLocaleString()}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">words</span> <span style="color:var(--fg-bright);">{totalWords.toLocaleString()}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">avg/post</span> <span style="color:var(--fg-bright);">{avgPostChars.toLocaleString()} chars</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">longest</span> <span style="color:var(--fg-bright);"><a href={"/blog/" + longestPost.slug} style="color:var(--fg);text-decoration:none;">{longestPost.title}</a></span></div>
-        <div style="line-height:1.9;font-size:0.7rem;color:var(--dim);padding-left:5.5rem;">({longestPost.len?.toLocaleString()} chars)</div>
+        <div class="act-stat-row"><span class="act-stat-k">chars</span><span class="act-stat-v">{totalChars.toLocaleString()}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">words</span><span class="act-stat-v">{totalWords.toLocaleString()}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">avg/post</span><span class="act-stat-v">{avgPostChars.toLocaleString()} chars</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">reading</span><span class="act-stat-v">≈ {totalReading} min</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">longest</span><span class="act-stat-v"><a href={"/blog/" + longestPost.slug}>{longestPost.title}</a></span></div>
+        <div style="line-height:1.5;font-size:0.7rem;color:var(--dim);text-align:right;">({longestPost.len?.toLocaleString()} chars)</div>
       </div>
       <div>
-        <div style="color:var(--dim);margin-bottom:0.35rem;border-bottom:1px dashed var(--border);padding-bottom:0.2rem;">code & media</div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">code lines</span> <span style="color:var(--fg-bright);">{codeLines.toLocaleString()}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">images</span> <span style="color:var(--fg-bright);">{allImages}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">cover images</span> <span style="color:var(--fg-bright);">{withCover}/{totalPosts}</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">links</span> <span style="color:var(--fg-bright);">{totalLinks}</span> <span style="color:var(--dim);">(ext: {totalExtLinks})</span></div>
-        <div style="line-height:1.9;"><span style="color:var(--yellow);">with series</span> <span style="color:var(--fg-bright);">{withSeries}</span></div>
+        <div style="color:var(--dim);margin-bottom:0.35rem;border-bottom:1px dashed var(--border);padding-bottom:0.2rem;">code &amp; media</div>
+        <div class="act-stat-row"><span class="act-stat-k">code lines</span><span class="act-stat-v">{codeLines.toLocaleString()}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">images</span><span class="act-stat-v">{allImages}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">cover</span><span class="act-stat-v">{withCover}/{totalPosts}</span></div>
+        <div class="act-stat-row"><span class="act-stat-k">links</span><span class="act-stat-v">{totalLinks} <span style="color:var(--dim);">(ext {totalExtLinks})</span></span></div>
+        <div class="act-stat-row"><span class="act-stat-k">with series</span><span class="act-stat-v">{withSeries}</span></div>
+        {topTag && <div class="act-stat-row"><span class="act-stat-k">top tag</span><span class="act-stat-v"><a href={"/tags/" + topTag[0]}>#{topTag[0]} · {topTag[1]}</a></span></div>}
       </div>
     </div>
   </div>
 
-  <!-- ─── ASCII uptime bar ─────────────── -->
+  <!-- ─── Up time ──────────────── -->
   <div class="section-box">
     <div class="sec-head">$ uptime (52w)</div>
-    <pre style="margin:0;background:none;border:none;padding:0;font-size:0.9rem;line-height:1.6;letter-spacing:1px;overflow-x:auto;" set:html={uptimeHtml}></pre>
+    <pre style="margin:0;background:none;border:none;padding:0;font-size:0.75rem;line-height:1.6;overflow-x:auto;" set:html={uptimeHtml}></pre>
   </div>
 
-  <!-- ─── Tables: bar-chart pieces (real data) ──── -->
+  <!-- ─── Tables (ascii.rest bar-chart pieces) ──────────────── -->
   <div class="section-box">
     <div class="sec-head">$ tables</div>
-    <div style="display:flex;gap:1.5rem;flex-wrap:wrap;align-items:flex-start;justify-content:space-around;">
+    <div class="ascii-data-row" style="display:flex;gap:1rem;flex-wrap:wrap;justify-content:space-around;align-items:flex-end;">
       <div style="flex:1;min-width:260px;">
-        <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">by year</div>
+        <div style="color:var(--dim);font-size:0.7rem;margin-bottom:0.35rem;">by year</div>
         <div class="ascii-data-piece" data-ascii-piece="bar-chart" data-ascii-options={yearChartOpts}></div>
       </div>
       <div style="flex:1;min-width:260px;">
-        <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">by weekday</div>
+        <div style="color:var(--dim);font-size:0.7rem;margin-bottom:0.35rem;">by weekday</div>
         <div class="ascii-data-piece" data-ascii-piece="bar-chart" data-ascii-options={wdChartOpts}></div>
       </div>
     </div>
-    <div style="border-top:1px dashed var(--border);margin-top:0.75rem;padding-top:0.75rem;display:flex;gap:2rem;flex-wrap:wrap;font-size:0.75rem;color:var(--dim);">
-      <span>series: <span style="color:var(--fg);">{seriesCount}</span></span>
-      <span>series posts: <span style="color:var(--fg);">{withSeries}</span></span>
-      <span>cover images: <span style="color:var(--fg);">{withCover}/{totalPosts}</span></span>
-      <span>links: <span style="color:var(--fg);">{totalLinks}</span> (ext: {totalExtLinks})</span>
-    </div>
   </div>
 
-  <!-- ─── Activity Heatmap ─────────────── -->
-  <div class="section-box" style="overflow-x:auto;" set:html={html}></div>
+  <!-- ─── Heatmap ──────────────── -->
+  <div class="section-box" style="overflow-x:auto;">
+    <div class="sec-head">$ heatmap -- {year}</div>
+    <div style="font-size:0.75rem;font-family:var(--font-mono);" set:html={heatHtml}></div>
+  </div>
 
-  <!-- ─── Tag Distribution (bar + pie side by side) ── -->
-  <div class="section-box" style="overflow-x:auto;" set:html={tagHtml}></div>
+  <!-- ─── Tags top list ──────────────── -->
+  <div class="section-box">
+    <div class="sec-head">$ tags --top 10</div>
+    <div set:html={tagHtml}></div>
+  </div>
 
-  <!-- ─── Charts ──────────────────────── -->
+  <!-- ─── Charts ──────────────── -->
   <div class="section-box">
     <div class="sec-head">$ charts</div>
-    <div style="display:flex;gap:1.5rem;flex-wrap:wrap;align-items:flex-start;justify-content:space-around;">
-      <div style="text-align:center;">
-        <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">tags pie</div>
+    <div style="display:flex;gap:1.25rem;flex-wrap:wrap;justify-content:space-around;align-items:center;">
+      <div style="text-align:center;position:relative;">
+        <div style="color:var(--dim);font-size:0.7rem;margin-bottom:0.4rem;">tags pie</div>
         <div style="position:relative;" set:html={pieSvg}></div>
       </div>
       <div style="text-align:center;">
-        <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">weekday radar</div>
+        <div style="color:var(--dim);font-size:0.7rem;margin-bottom:0.4rem;">weekday radar</div>
         <div set:html={radarHtml}></div>
       </div>
       <div style="text-align:center;">
-        <div style="color:var(--dim);margin-bottom:0.4rem;font-size:0.75rem;">cumulative posts</div>
-        <pre id="cum-sparkline" class="ascii-piece" style="margin:0;"></pre>
+        <div style="color:var(--dim);font-size:0.7rem;margin-bottom:0.4rem;">cumulative posts</div>
+        <div id="cum-sparkline" class="ascii-piece" style="margin:0 auto;width:230px;min-height:70px;display:flex;align-items:center;justify-content:center;"></div>
       </div>
     </div>
   </div>
 
   <!-- ─── Recent Posts ──────────────── -->
-  <div style="margin-top:1.5rem;">
-    <div style="margin-bottom:0.5rem;color:var(--dim);font-size:0.75rem;">$ cat --recent 10</div>
+  <div class="section-box">
+    <div class="sec-head">$ cat --recent 10</div>
     <ul class="post-list">
       {posts.sort((a, b) => b.data.date.valueOf() - a.data.date.valueOf()).slice(0, 10).map((p) => (
         <li class="post-item">
@@ -451,17 +433,37 @@ lineHtml += lineLabelsBottom + "</svg>";
       ))}
     </ul>
   </div>
-</Layout>
 
 <script is:inline define:vars={{ cumValues: cumData.map(c => c.count) }}>
-// kit sparkline — real cumulative data via esm.sh (CDN, no build step)
-var host = document.getElementById("cum-sparkline");
-if (window.asciiRest && host) {
-  window.asciiRest.kit().then(function(kit) {
-    window.asciiRest.mountKitPiece(host, kit.sparkline(JSON.parse(JSON.stringify(cumValues)), { label: "posts" }));
-    host.firstChild && (host.style.color = "var(--green)");
-  }).catch(function() { host.textContent = "(sparkline unavailable)"; });
-} else if (host) {
-  host.textContent = "(sparkline unavailable)";
-}
+(function() {
+  // 标签饼图 hover tooltip（fixed 定位，不受滚屏偏移影响）
+  var segs = document.querySelectorAll(".pie-seg");
+  var tip = document.getElementById("pie-tooltip");
+  if (tip) {
+    segs.forEach(function(s) {
+      s.addEventListener("mouseenter", function() { tip.textContent = s.getAttribute("data-tag") || ""; tip.style.display = "block"; });
+      s.addEventListener("mousemove", function(e) { tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 12) + "px"; });
+      s.addEventListener("mouseleave", function() { tip.style.display = "none"; });
+    });
+  }
+
+  // cumulative sparkline — window.asciiRest 由模块脚本异步就绪，需等待
+  var host = document.getElementById("cum-sparkline");
+  if (host) {
+    var tries = 0;
+    function mountSpark() {
+      if (window.asciiRest && window.asciiRest.kit) {
+        window.asciiRest.kit().then(function(kit) {
+          window.asciiRest.mountKitPiece(host, kit.sparkline(JSON.parse(JSON.stringify(cumValues)), { label: "posts", width: 26, height: 5 }));
+          if (host.firstChild) host.style.color = "var(--green)";
+        }).catch(function() { host.textContent = "(sparkline unavailable)"; });
+        return;
+      }
+      if (tries++ < 40) setTimeout(mountSpark, 100);
+      else host.textContent = "(sparkline unavailable)";
+    }
+    mountSpark();
+  }
+})();
 </script>
+</Layout>
