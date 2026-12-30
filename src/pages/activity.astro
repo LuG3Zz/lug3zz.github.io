@@ -318,6 +318,58 @@ radarHtml += radarLabels + "</svg>";
 ---
 
 <Layout title="activity">
+  <style is:inline>
+    /* activity 页专属样式内联在页面里：SPA 切页时随 innerHTML 一起生效，
+       不受外部 CSS 缓存/旧版本影响 */
+    .ascii-data-piece {
+      font-size: 0.6rem;
+      line-height: 1.2;
+      color: var(--fg);
+      display: flex;
+      justify-content: center;
+    }
+    .act-stat-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      line-height: 1.9;
+      font-size: 0.8125rem;
+    }
+    .act-stat-k { color: var(--yellow); white-space: nowrap; }
+    .act-stat-v {
+      color: var(--fg-bright);
+      text-align: right;
+      font-size: 0.78rem;
+      min-width: 0;
+    }
+    .act-stat-v a { color: var(--fg-bright); text-decoration: none; }
+    .act-stat-v a:hover { color: var(--green); }
+    .act-tag-row {
+      display: flex;
+      align-items: baseline;
+      gap: 0.6rem;
+      line-height: 1.95;
+      font-size: 0.8rem;
+    }
+    .act-tag-link {
+      color: var(--fg);
+      text-decoration: none;
+      min-width: 7.5rem;
+    }
+    .act-tag-link:hover { color: var(--green); }
+    .act-tag-bar {
+      font-size: 0.75rem;
+      letter-spacing: 0.5px;
+      white-space: pre;
+    }
+    .act-tag-count { color: var(--dim); margin-left: auto; }
+    .act-tag-more { color: var(--dim); font-size: 0.75rem; margin-top: 0.4rem; }
+    .act-tag-more a { color: var(--blue); }
+    .act-pie-legend { text-align: left; font-size: 0.72rem; line-height: 1.8; }
+    .act-pie-legend-row { white-space: nowrap; }
+  </style>
+
   <div style="margin-bottom:0.5rem;">
     <span style="color:var(--green);">[</span><span class="prompt-user-display" style="color:var(--yellow);">guest</span><span style="color:var(--dim);">@brownlu-blog]</span>
     <span style="color:var(--dim);"> ~ $ </span>

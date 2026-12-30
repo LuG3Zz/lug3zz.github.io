@@ -82,7 +82,7 @@
 - `src/data/quotes.js` — fortune quotes for homepage + command
 
 ## Styling
-- Pure CSS in `src/styles/terminal.css`
+- Pure CSS in `src/styles/terminal.css`（跨页共享样式）；**SPA 切页不会刷新外部 CSS**，页面专属样式（如 activity 的 `.act-*` / `.ascii-data-piece` 覆盖）用页面内 `<style is:inline>` 随 HTML 走，避免旧 CSS 缓存导致新页面样式丢失
 - CSS custom properties for theming in `:root` + theme-specific `[data-theme="..."]`
 - `.section-box` / `.sec-head` — reusable terminal-style section containers with border and mono font
 - `.expand-btn` — fixed position expand buttons for sidebar panels
