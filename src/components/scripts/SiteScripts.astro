@@ -853,70 +853,116 @@
     function step(i) {
       if (i >= text.length) { el.textContent = text; return; }
       el.textContent = text.slice(0, i + 1);
-      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
       var delay = text.charCodeAt(i) > 127 ? 30 : 15 + Math.random() * 20;
       typeTimer = setTimeout(function() { step(i + 1); }, delay);
     }
     step(0);
   }
 
+  function profileBar(done, total, color) {
+    var cells = 10;
+    var filled = total > 0 ? Math.max(0, Math.min(cells, Math.round((done / total) * cells))) : 0;
+    return '<span class="profile-bar" style="color:' + (color || "var(--green)") + ';">' +
+      "\u2588".repeat(filled) + "\u2591".repeat(cells - filled) + "</span>";
+  }
+
+  function profileAvatarHtml() {
+    var ascii = localStorage.getItem("avatar-ascii");
+    if (ascii) {
+      return '<pre class="profile-avatar-ascii">' + escHtml(ascii) + '</pre>';
+    }
+    return '<img src="/images/avatar.png" alt="avatar" style="filter:' + getThemeFilter() + ';" />';
+  }
+
+  function profileIdentityHtml(user, statusClass, statusText) {
+    return '<div class="profile-card">'
+      + '<div class="profile-head"><span class="profile-head-title">identity</span>'
+      + '<span class="profile-badge ' + statusClass + '">' + statusText + '</span></div>'
+      + '<div class="profile-avatar-wrap">' + profileAvatarHtml()
+      + '<div class="profile-avatar-cap">// avatar.png</div></div>'
+      + '<div class="profile-prompt"><span style="color:var(--green);">' + escHtml(user) + '</span>'
+      + '<span style="color:var(--dim);">@</span><span style="color:var(--blue);">brownlu-blog</span></div>'
+      + '</div>';
+  }
+
+  function profileLinksHtml() {
+    return '<div class="profile-card"><div class="profile-head"><span class="profile-head-title">links</span></div>'
+      + '<a class="profile-link" href="/about">/about</a>'
+      + '<a class="profile-link" href="https://github.com/LuG3Zz" target="_blank" rel="noopener">github.com/LuG3Zz</a>'
+      + '</div>';
+  }
+
+  function profileBindActions() {
+    var loginBtn = document.getElementById("profile-login-btn");
+    if (loginBtn) loginBtn.addEventListener("click", function() {
+      if (typeof window.openLoginDialog === "function") window.openLoginDialog();
+    });
+    var logoutBtn = document.getElementById("profile-logout-btn");
+    if (logoutBtn) logoutBtn.addEventListener("click", function() {
+      authLogout();
+      updatePrompt();
+      refreshPageUserLabels();
+      renderProfile();
+      showToast("logged out");
+    });
+  }
+
   function renderProfile() {
     var loggedIn = isAuthed();
     var right = document.getElementById("info-right");
     if (!right) return;
-    if (!loggedIn) { renderAuthorInfo(); right.style.display = "block"; }
-    else { renderUserProfile(); right.style.display = "block"; }
+    if (!loggedIn) renderAuthorInfo();
+    else renderUserProfile();
+    right.style.display = "block";
     expandPanel("right");
   }
 
-
   function renderAuthorInfo() {
     var bioText = (gistData && gistData.bio) || localStorage.getItem("profile-bio") || "\u559c\u6b22\u5199\u4ee3\u7801\u3001\u6298\u817e\u7ec8\u7aef";
-    var html = '<img src="/images/avatar.png" alt="avatar" style="max-width:100%;height:auto;border-radius:4px;border:1px solid var(--border);margin-bottom:0.5rem;filter:' + getThemeFilter() + ';" />';
-    html += '<div style="border-top:1px dashed var(--border);margin:0.5rem 0;"></div>';
-    html += '<div id="profile-bio" style="font-size:0.75rem;line-height:1.8;">';
-    html += 'author: <span style="color:var(--green)">lug3zz</span><br>';
-    html += '<span id="bio-typewriter" style="color:var(--dim);font-size:0.65rem;"></span><br>';
-    html += '<a href="/about" style="color:var(--blue)">/about</a><br>';
-    html += '<a href="https://github.com/LuG3Zz" style="color:var(--dim);font-size:0.65rem;">github.com/LuG3Zz</a>';
-    html += '</div>';
+    var html = profileIdentityHtml("lug3zz", "guest", "guest");
+    html += '<div class="profile-card"><div class="profile-head"><span class="profile-head-title">bio</span></div>'
+      + '<div class="profile-bio-text" id="bio-typewriter"></div></div>';
+    html += profileLinksHtml();
+    html += '<div class="profile-actions"><button type="button" class="ascii-btn" id="profile-login-btn">[ login ]</button></div>';
     document.getElementById("profile-content").innerHTML = html;
     typeBio(bioText);
+    profileBindActions();
   }
 
   function renderUserProfile() {
     var username = authUser() || "user";
-    var html = '<img src="/images/avatar.png" alt="avatar" style="max-width:100%;height:auto;border-radius:4px;border:1px solid var(--border);margin-bottom:0.5rem;filter:' + getThemeFilter() + ';" />';
-    html += '<div style="border-top:1px dashed var(--border);margin:0.5rem 0;"></div>';
-    html += '<div id="profile-bio" style="font-size:0.75rem;line-height:1.8;">';
-    html += 'user: <span style="color:var(--green)">' + escHtml(username) + '</span><br>';
-    html += 'status: <span style="color:var(--green)">logged in</span><br>';
     var bioText = (gistData && gistData.bio) || localStorage.getItem("profile-bio");
-    if (bioText) html += '<span id="bio-typewriter" style="color:var(--dim);font-size:0.65rem;"></span><br>';
     var fEl = document.getElementById("footer-uptime");
     var uptime = fEl ? fEl.textContent : "--";
-    html += 'uptime: ' + uptime + '<br>';
-    html += 'date: ' + new Date().toISOString().slice(0, 10) + '<br>';
-    html += '</div>';
+    var today = new Date().toISOString().slice(0, 10);
+    var html = profileIdentityHtml(username, "online", "online");
+    html += '<div class="profile-card"><div class="profile-head"><span class="profile-head-title">session</span></div>'
+      + '<div class="profile-row"><span class="profile-k">uptime</span><span class="profile-v">' + escHtml(uptime) + '</span></div>'
+      + '<div class="profile-row"><span class="profile-k">date</span><span class="profile-v">' + today + '</span></div>'
+      + '<div class="profile-actions"><button type="button" class="ascii-btn" id="profile-logout-btn">[ logout ]</button></div></div>';
+    if (bioText) {
+      html += '<div class="profile-card"><div class="profile-head"><span class="profile-head-title">bio</span></div>'
+        + '<div class="profile-bio-text" id="bio-typewriter"></div></div>';
+    }
     if (gistData) {
-      html += '<div style="border-top:1px dashed var(--border);margin:0.5rem 0;"></div>';
-      html += '<div style="font-size:0.75rem;line-height:1.8;"><span style="color:var(--yellow)">\u2014\u2014 stats \u2014\u2014</span><br>';
       var todos = gistData.todos || [];
       var doneTodos = todos.filter(function(t) { return t.done; }).length;
-      html += 'todos: ' + doneTodos + '/' + todos.length + '<br>';
-      var today = new Date().toISOString().slice(0, 10);
       var habitKeys = gistData.habits ? Object.keys(gistData.habits) : [];
       var doneHabits = 0;
       for (var hi = 0; hi < habitKeys.length; hi++) {
-        if (gistData.habits[habitKeys[hi]][today]) doneHabits++;
+        if (gistData.habits[habitKeys[hi]] && gistData.habits[habitKeys[hi]][today]) doneHabits++;
       }
-      html += 'habits: ' + doneHabits + '/' + habitKeys.length + '<br>';
       var pomos = (gistData.pomodoros && gistData.pomodoros[today]) || 0;
-      html += 'pomos: ' + pomos + '<br>';
-      html += '</div>';
+      html += '<div class="profile-card"><div class="profile-head"><span class="profile-head-title">stats</span></div>'
+        + '<div class="profile-row"><span class="profile-k">todos</span><span class="profile-v">' + profileBar(doneTodos, todos.length, "var(--cyan)") + ' ' + doneTodos + '/' + todos.length + '</span></div>'
+        + '<div class="profile-row"><span class="profile-k">habits</span><span class="profile-v">' + profileBar(doneHabits, habitKeys.length, "var(--yellow)") + ' ' + doneHabits + '/' + habitKeys.length + '</span></div>'
+        + '<div class="profile-row"><span class="profile-k">pomos</span><span class="profile-v">' + profileBar(pomos, 8, "var(--green)") + ' ' + pomos + '/8</span></div>'
+        + '</div>';
     }
+    html += profileLinksHtml();
     document.getElementById("profile-content").innerHTML = html;
     if (bioText) typeBio(bioText);
+    profileBindActions();
   }
 
   // ─── Sidebar alignment ────────────────────

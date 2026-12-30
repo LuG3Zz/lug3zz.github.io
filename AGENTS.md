@@ -27,7 +27,7 @@
 - Weather widget on homepage via **Open-Meteo** API（geolocation → IP 定位兜底 → `weather <city>` geocoding；wttr.in 国内不可达已弃用）
 - Music player via `music-api.gdstudio.xyz` (search/play/next/prev/stop/list) + floating Dynamic Island with animated spectrum
 - **Sidebar panels**: left `#info-left` for todo/habit/mood/post display, right `#info-right` for profile (author info when logged out, user profile when logged in). Both `position: fixed` with slide-in animation via `transform: translateX`. Vertical alignment dynamically set to nav bottom. Expand/collapse via `[<]`/`[>]` buttons and `togglePanel()`/`expandPanel()` functions.
-- **Profile system**: `profile avatar <url>` converts image to ASCII via Canvas, `profile bio <text>` sets welcome message (synced to remote store when logged in). Author avatar displayed directly as `<img>` with CSS filter `grayscale(100%) sepia(100%) hue-rotate()` adapting to current theme's `--green` color.
+- **Profile system**: 右侧面板 `renderProfile` 按登录态渲染卡片式布局（`profile-card` / `profile-head` / `profile-badge` / `profile-row` / `profile-bar`）——身份卡（头像 + `user@host` + guest/online 徽章）、bio 打字机、links，登录后追加 session（uptime/date/logout）与 stats（todos/habits/pomos ASCII 进度条）；`profile avatar <url>` 生成 `avatar-ascii`（优先展示），否则显示 `/images/avatar.png` 并按主题滤镜染色。`[login]`/`[logout]` 按钮直接绑定弹窗/登出。
 - **Typewriter effects**: `/now` page posts type out character by character. Bio text in profile sidebar types out with smooth scrolling (`typeBio()` function).
 - Fortune quotes（一言 API + 本地兜底）, back-to-top, post pinning, cover images, 顶部字符进度条, 图片 lightbox, 代码块语言标签, OG meta
 - Remark plugins for Obsidian syntax (`[[wikilink]]`, `![[image]]`, `> [!callout]`)

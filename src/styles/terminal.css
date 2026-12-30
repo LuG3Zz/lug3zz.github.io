@@ -1215,3 +1215,104 @@ pre .line-number {
   line-height: inherit;
   color: inherit;
 }
+
+/* ─── Profile panel ──────────────────────────────────────── */
+.profile-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg) 88%, var(--fg) 12%);
+  padding: 0.55rem 0.65rem;
+  margin-bottom: 0.7rem;
+}
+.profile-head {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--dim);
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+  margin-bottom: 0.45rem;
+}
+.profile-head::before {
+  content: "\25c6";
+  color: var(--green);
+  font-size: 0.5rem;
+}
+.profile-head-title { flex: 1; }
+.profile-badge {
+  font-size: 0.58rem;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0.02rem 0.3rem;
+  letter-spacing: 0.05em;
+}
+.profile-badge.online { color: var(--green); border-color: var(--green); }
+.profile-badge.guest { color: var(--yellow); border-color: var(--yellow); }
+.profile-avatar-wrap {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  padding: 0.3rem;
+  margin-bottom: 0.4rem;
+  overflow: hidden;
+}
+.profile-avatar-wrap img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 3px;
+}
+.profile-avatar-ascii {
+  margin: 0;
+  color: var(--green);
+  font-size: 0.3rem;
+  line-height: 1.05;
+  white-space: pre;
+  overflow-x: auto;
+  background: none;
+  border: none;
+  padding: 0;
+}
+.profile-avatar-cap {
+  text-align: right;
+  font-size: 0.55rem;
+  color: var(--dim);
+  margin-top: 0.2rem;
+}
+.profile-prompt {
+  font-size: 0.76rem;
+  line-height: 1.5;
+  padding-left: 0.15rem;
+}
+.profile-bio-text {
+  font-size: 0.7rem;
+  line-height: 1.65;
+  color: var(--dim);
+  min-height: 1.1em;
+}
+.profile-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.7rem;
+  line-height: 1.75;
+}
+.profile-k { color: var(--dim); flex-shrink: 0; }
+.profile-v { color: var(--fg); text-align: right; white-space: nowrap; }
+.profile-bar {
+  font-size: 0.62rem;
+  letter-spacing: 0.5px;
+}
+.profile-link {
+  display: block;
+  font-size: 0.7rem;
+  line-height: 1.8;
+  color: var(--blue);
+}
+.profile-link:hover { color: var(--green); }
+.profile-actions {
+  margin-top: 0.4rem;
+  display: flex;
+  gap: 0.4rem;
+}
